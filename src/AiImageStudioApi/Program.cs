@@ -485,16 +485,30 @@ aiGroup.MapPost("/generate-layer", async (
     return Results.Ok(generated);
 }).RequireAuthorization("media.write").DisableAntiforgery();
 
-// 8. Planejador Multi-IA de Flyers em Camadas Editáveis (GPT / Gemini / Cloudflare / Local)
+// 8. Planejador Multi-IA de Flyers em Camadas Editáveis (GPT / Gemini / Cloudflare / fal.ai / Local)
 aiGroup.MapPost("/flyer-plan", async (
     FlyerPlanRequest request,
+    System.Security.Claims.ClaimsPrincipal user,
     IFlyerLayerPlannerService flyerPlanner,
     CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(request.Prompt))
         return Results.BadRequest(new { message = "Informe o campo 'prompt' descrevendo o flyer desejado." });
 
-    var plan = await flyerPlanner.PlanFlyerAsync(request, ct);
+    var planClaim = user.FindFirst("plan_tier")?.Value ?? user.FindFirst("plan")?.Value ?? "Free";
+    var isPaidOrAdmin = string.Equals(planClaim, "Paid", StringComparison.OrdinalIgnoreCase)
+        || user.IsInRole("Admin")
+        || string.Equals(user.FindFirst("is_admin")?.Value, "true", StringComparison.OrdinalIgnoreCase);
+
+    var reqProvider = (request.PlannerProvider ?? "openai").Trim().ToLowerInvariant();
+    var isPaidOnlyProvider = reqProvider.StartsWith("fal-", StringComparison.OrdinalIgnoreCase)
+        || reqProvider == "cloudflare-flux-hq";
+
+    var effectiveRequest = (!isPaidOrAdmin && isPaidOnlyProvider)
+        ? request with { PlannerProvider = "cloudflare-flux" }
+        : request;
+
+    var plan = await flyerPlanner.PlanFlyerAsync(effectiveRequest, ct);
     return Results.Ok(plan);
 }).RequireAuthorization("media.write").DisableAntiforgery();
 

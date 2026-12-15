@@ -87,17 +87,30 @@ public sealed class FlyerLayerPlannerService : IFlyerLayerPlannerService
     private readonly IAiStudioRuntimeConfig _config;
     private readonly IObjectStorageService _storage;
     private readonly ICloudflareWorkersAiImageService? _cloudflareAi;
+    private readonly IThumbnailLayerPlannerService? _layerGenerator;
+
+    private static readonly HashSet<string> ImageEngineProviders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "fal-flux-dev",
+        "fal-ideogram",
+        "fal-flux-pro",
+        "fal-recraft",
+        "cloudflare-flux",
+        "cloudflare-flux-hq"
+    };
 
     public FlyerLayerPlannerService(
         HttpClient httpClient,
         IAiStudioRuntimeConfig config,
         IObjectStorageService storage,
-        ICloudflareWorkersAiImageService? cloudflareAi = null)
+        ICloudflareWorkersAiImageService? cloudflareAi = null,
+        IThumbnailLayerPlannerService? layerGenerator = null)
     {
         _httpClient = httpClient;
         _config = config;
         _storage = storage;
         _cloudflareAi = cloudflareAi;
+        _layerGenerator = layerGenerator;
     }
 
     public async Task<FlyerPlanResponse> PlanFlyerAsync(FlyerPlanRequest request, CancellationToken cancellationToken = default)
@@ -110,10 +123,37 @@ public sealed class FlyerLayerPlannerService : IFlyerLayerPlannerService
             ? "openai"
             : request.PlannerProvider.Trim().ToLowerInvariant();
 
+        var isImageEngineSelection = ImageEngineProviders.Contains(requested);
+
         ParsedFlyerBlueprint? blueprint = null;
         string plannerUsed = "Analisador Estruturado Local";
 
-        if (requested == "openai" && _config.OpenAiConfigured)
+        if (isImageEngineSelection)
+        {
+            // Quando o usuário escolhe um motor de imagem (fal.ai / Cloudflare FLUX) no teste comparativo,
+            // usa o melhor LLM disponível para separar as camadas e gera o fundo no motor de imagem selecionado.
+            if (_config.OpenAiConfigured)
+            {
+                blueprint = await TryPlanWithOpenAiAsync(prompt, width, height, request.Locale, cancellationToken);
+                if (blueprint is not null) plannerUsed = $"OpenAI GPT ({_config.OpenAiModel})";
+            }
+            if (blueprint is null && _config.GeminiConfigured)
+            {
+                blueprint = await TryPlanWithGeminiAsync(prompt, width, height, request.Locale, cancellationToken);
+                if (blueprint is not null) plannerUsed = "Google Gemini 2.5 Flash";
+            }
+            if (blueprint is null && !string.IsNullOrWhiteSpace(_config.CloudflareAiAccountId) && !string.IsNullOrWhiteSpace(_config.CloudflareAiApiToken))
+            {
+                blueprint = await TryPlanWithCloudflareLlmAsync(prompt, width, height, request.Locale, cancellationToken);
+                if (blueprint is not null) plannerUsed = "Cloudflare Workers AI (Llama 3.1)";
+            }
+            if (blueprint is null)
+            {
+                blueprint = DecomposeFlyerLocally(prompt, width, height);
+                plannerUsed = "Analisador Estruturado Local";
+            }
+        }
+        else if (requested == "openai" && _config.OpenAiConfigured)
         {
             blueprint = await TryPlanWithOpenAiAsync(prompt, width, height, request.Locale, cancellationToken);
             if (blueprint is not null)
@@ -140,22 +180,52 @@ public sealed class FlyerLayerPlannerService : IFlyerLayerPlannerService
                 : $"Analisador Estruturado Local (fallback de {requested.ToUpperInvariant()})";
         }
 
-        // Gera o fundo real do flyer via Cloudflare Workers AI (FLUX.1 [schnell]) com fallback procedural
-        byte[] bgBytes;
-        string bgExt = ".jpg";
-        string bgContentType = "image/jpeg";
+        // Gera o fundo real do flyer: se um motor de imagem específico foi escolhido (fal.ai / Cloudflare HQ),
+        // delega ao gerador unificado; caso contrário usa Cloudflare FLUX.1 [schnell] (4 steps).
         string imgEngineUsed = "Motor Local";
+        string bgStorageKey;
+        string bgDownloadUrl;
+        var bgPrompt = $"{blueprint.BackgroundPrompt}, clean commercial flyer background design, no text, no letters, no watermark, ample negative space for typography, studio lighting, ultra crisp";
 
-        if (_cloudflareAi is { IsConfigured: true })
+        if (isImageEngineSelection && _layerGenerator is not null)
         {
-            var bgPrompt = $"{blueprint.BackgroundPrompt}, clean commercial flyer background design, no text, no letters, no watermark, ample negative space for typography, studio lighting, ultra crisp";
-            var cf = await _cloudflareAi.GenerateImageAsync(bgPrompt, steps: 4, cancellationToken);
-            if (cf.Succeeded && cf.ImageBytes is { Length: > 0 })
+            var tier = requested == "cloudflare-flux" ? "draft" : "pro";
+            var gen = await _layerGenerator.GenerateLayerImageAsync(
+                new GenerateLayerImageRequest(
+                    Prompt: bgPrompt,
+                    LayerType: "background",
+                    Width: width,
+                    Height: height,
+                    RemoveBackground: false,
+                    ImageProvider: requested,
+                    QualityTier: tier),
+                cancellationToken);
+            bgStorageKey = gen.StorageKey;
+            bgDownloadUrl = gen.DownloadUrl;
+            imgEngineUsed = gen.ProviderUsed;
+        }
+        else
+        {
+            byte[] bgBytes;
+            string bgExt = ".jpg";
+            string bgContentType = "image/jpeg";
+
+            if (_cloudflareAi is { IsConfigured: true })
             {
-                bgBytes = cf.ImageBytes;
-                bgContentType = cf.ContentType;
-                bgExt = bgContentType.Contains("png", StringComparison.OrdinalIgnoreCase) ? ".png" : ".jpg";
-                imgEngineUsed = cf.ProviderLabel;
+                var cf = await _cloudflareAi.GenerateImageAsync(bgPrompt, steps: 4, cancellationToken);
+                if (cf.Succeeded && cf.ImageBytes is { Length: > 0 })
+                {
+                    bgBytes = cf.ImageBytes;
+                    bgContentType = cf.ContentType;
+                    bgExt = bgContentType.Contains("png", StringComparison.OrdinalIgnoreCase) ? ".png" : ".jpg";
+                    imgEngineUsed = cf.ProviderLabel;
+                }
+                else
+                {
+                    bgBytes = ThumbnailLayerPlannerService.RenderProceduralBackground(width, height, blueprint.Mood, blueprint.PrimaryColorHex, blueprint.SecondaryColorHex);
+                    bgExt = ".png";
+                    bgContentType = "image/png";
+                }
             }
             else
             {
@@ -163,20 +233,16 @@ public sealed class FlyerLayerPlannerService : IFlyerLayerPlannerService
                 bgExt = ".png";
                 bgContentType = "image/png";
             }
-        }
-        else
-        {
-            bgBytes = ThumbnailLayerPlannerService.RenderProceduralBackground(width, height, blueprint.Mood, blueprint.PrimaryColorHex, blueprint.SecondaryColorHex);
-            bgExt = ".png";
-            bgContentType = "image/png";
-        }
 
-        var storedBg = await _storage.SaveAsync(
-            "ai/flyer-backgrounds",
-            $"flyer_bg_{width}x{height}{bgExt}",
-            bgBytes,
-            bgContentType,
-            cancellationToken);
+            var storedBg = await _storage.SaveAsync(
+                "ai/flyer-backgrounds",
+                $"flyer_bg_{width}x{height}{bgExt}",
+                bgBytes,
+                bgContentType,
+                cancellationToken);
+            bgStorageKey = storedBg.StorageKey;
+            bgDownloadUrl = $"/api/v1/files/{storedBg.StorageKey}";
+        }
 
         sw.Stop();
 
@@ -193,8 +259,8 @@ public sealed class FlyerLayerPlannerService : IFlyerLayerPlannerService
                 Category: blueprint.Category,
                 PrimaryColorHex: blueprint.PrimaryColorHex,
                 SecondaryColorHex: blueprint.SecondaryColorHex,
-                StorageKey: storedBg.StorageKey,
-                DownloadUrl: $"/api/v1/files/{storedBg.StorageKey}",
+                StorageKey: bgStorageKey,
+                DownloadUrl: bgDownloadUrl,
                 Width: width,
                 Height: height),
             Shapes: blueprint.Shapes,
