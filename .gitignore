@@ -16,7 +16,8 @@ obj/
 *.log
 
 # Storage local e modelos pesados
-storage/
+/storage/
+src/*/storage/
 *.onnx
 *.db
 *.sqlite
