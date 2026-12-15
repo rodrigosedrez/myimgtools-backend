@@ -143,12 +143,14 @@ services:
       OAuth2__Audience: ${OAUTH2_AUDIENCE}
       OAuth2__SecretKey: ${OAUTH2_SECRET_KEY}
       OAuth2__AdminApiKey: ${OAUTH2_ADMIN_API_KEY}
-      OAuth2__AdminAccounts__0__Username: ${ADMIN_RODRIGO_USERNAME}
-      OAuth2__AdminAccounts__0__Email: ${ADMIN_RODRIGO_EMAIL}
-      OAuth2__AdminAccounts__0__Password: ${ADMIN_RODRIGO_PASSWORD}
-      OAuth2__AdminAccounts__1__Username: ${ADMIN_GABRIELA_USERNAME}
-      OAuth2__AdminAccounts__1__Email: ${ADMIN_GABRIELA_EMAIL}
-      OAuth2__AdminAccounts__1__Password: ${ADMIN_GABRIELA_PASSWORD}
+      AdminBootstrap__Users__0__Username: ${ADMIN_RODRIGO_USERNAME}
+      AdminBootstrap__Users__0__Email: ${ADMIN_RODRIGO_EMAIL}
+      AdminBootstrap__Users__0__Password: ${ADMIN_RODRIGO_PASSWORD}
+      AdminBootstrap__Users__0__MonthlyCredits: "2000"
+      AdminBootstrap__Users__1__Username: ${ADMIN_GABRIELA_USERNAME}
+      AdminBootstrap__Users__1__Email: ${ADMIN_GABRIELA_EMAIL}
+      AdminBootstrap__Users__1__Password: ${ADMIN_GABRIELA_PASSWORD}
+      AdminBootstrap__Users__1__MonthlyCredits: "2000"
       OAuth2__Clients__0__ClientId: myimgtools-studio
       OAuth2__Clients__0__ClientSecret: ${OAUTH2_STUDIO_CLIENT_SECRET}
       OAuth2__Clients__1__ClientId: presets-catalog-collector
