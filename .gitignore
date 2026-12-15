@@ -17,7 +17,7 @@ obj/
 
 # Storage local e modelos pesados
 /storage/
-src/*/storage/
+!src/Aplication/Storage/
 *.onnx
 *.db
 *.sqlite
