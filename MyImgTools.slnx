@@ -1,0 +1,16 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AiImageStudioApi/AiImageStudioApi.csproj" />
+    <Project Path="src/Aplication/Aplication.csproj" />
+    <Project Path="src/CrossCutting/CrossCutting.csproj" />
+    <Project Path="src/Domain/Domain.csproj" />
+    <Project Path="src/ImageConverterApi/ImageConverterApi.csproj" />
+    <Project Path="src/Infrastructure/Infrastructure.csproj" />
+    <Project Path="src/MainApi/MainApi.csproj" />
+    <Project Path="src/MediaProcessorApi/MediaProcessorApi.csproj" />
+    <Project Path="src/PresetsCatalogApi/PresetsCatalogApi.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/MyImgTools.UnitTests/MyImgTools.UnitTests.csproj" />
+  </Folder>
+</Solution>

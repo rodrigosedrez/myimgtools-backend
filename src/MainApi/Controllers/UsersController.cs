@@ -1,0 +1,557 @@
+using System.Security.Claims;
+using Domain.Entities;
+using Domain.Enums;
+using Domain.Repositories;
+using MainApi.Security;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+
+namespace MainApi.Controllers;
+
+[ApiController]
+[Route("api/v1/users")]
+[Produces("application/json")]
+public class UsersController : ControllerBase
+{
+    private readonly IUserAccountRepository _userRepository;
+    private readonly ICreditTransactionRepository _creditTransactionRepository;
+
+    public UsersController(
+        IUserAccountRepository userRepository,
+        ICreditTransactionRepository creditTransactionRepository)
+    {
+        _userRepository = userRepository;
+        _creditTransactionRepository = creditTransactionRepository;
+    }
+
+    public sealed record RegisterUserRequest(string Username, string Email, string Password);
+    public sealed record AdminCreateUserRequest(string Username, string Email, string Password, bool IsAdmin = false, UserPlanTier PlanTier = UserPlanTier.Free, int? InitialCredits = null);
+    public sealed record UpdateUserStatusRequest(bool IsActive);
+    public sealed record UpdateUserPlanRequest(UserPlanTier PlanTier);
+    public sealed record UpdateUserPreferencesRequest(string? PreferredTheme, string? PreferredLocale);
+    public sealed record ChangeMyPasswordRequest(string NewPassword, string? CurrentPassword = null);
+    public sealed record GrantCreditsRequest(int Amount, CreditTransactionType Type = CreditTransactionType.Purchase, string Reason = "Recarga de créditos", string? ExternalReference = null);
+    public sealed record ConsumeCreditsRequest(int Amount, string Reason, string? ExternalReference = null);
+    public sealed record CreditTransactionResponse(
+        Guid Id,
+        CreditTransactionType Type,
+        int Amount,
+        int BalanceAfter,
+        string Reason,
+        string? ExternalReference,
+        DateTime CreatedAtUtc);
+    public sealed record UserCreditsSummaryResponse(
+        Guid UserId,
+        string Username,
+        UserPlanTier PlanTier,
+        byte QueuePriority,
+        int CreditBalance,
+        IReadOnlyList<CreditTransactionResponse> RecentTransactions);
+    public sealed record UserAccountResponse(
+        Guid Id,
+        string Username,
+        string Email,
+        string Role,
+        UserPlanTier PlanTier,
+        byte QueuePriority,
+        int CreditBalance,
+        string PreferredTheme,
+        string PreferredLocale,
+        bool IsAdmin,
+        bool HasAdminKey,
+        string[] AllowedScopes,
+        bool IsActive,
+        DateTime CreatedAtUtc,
+        bool GoogleConnected = false,
+        string? GoogleEmail = null,
+        bool FacebookConnected = false,
+        string? FacebookEmail = null);
+
+    // Cadastro público de novos usuários comuns (nunca concede chave de Admin)
+    [HttpPost("register")]
+    [AllowAnonymous]
+    [EnableRateLimiting("auth")]
+    [Consumes("application/json")]
+    [ProducesResponseType(typeof(UserAccountResponse), StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<UserAccountResponse>> Register(
+        [FromBody] RegisterUserRequest request,
+        CancellationToken cancellationToken)
+    {
+        return await CreateUserInternalAsync(request.Username, request.Email, request.Password, isAdmin: false, UserPlanTier.Free, initialCredits: null, cancellationToken);
+    }
+
+    // Criação de usuários pelo Administrador único (JWT Admin ou Header X-Admin-Key)
+    [HttpPost]
+    [AllowAnonymous]
+    [Consumes("application/json")]
+    [ProducesResponseType(typeof(UserAccountResponse), StatusCodes.Status201Created)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<UserAccountResponse>> CreateByAdmin(
+        [FromBody] AdminCreateUserRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!await IsAuthorizedSingleAdminAsync(cancellationToken))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao único usuário Administrador (JWT Admin ou X-Admin-Key)." });
+
+        return await CreateUserInternalAsync(request.Username, request.Email, request.Password, request.IsAdmin, request.PlanTier, request.InitialCredits, cancellationToken);
+    }
+
+    // Listagem de usuários (somente Administrador único)
+    [HttpGet]
+    [AllowAnonymous]
+    [ProducesResponseType(typeof(IReadOnlyList<UserAccountResponse>), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    public async Task<ActionResult<IReadOnlyList<UserAccountResponse>>> GetAll(CancellationToken cancellationToken)
+    {
+        if (!await IsAuthorizedSingleAdminAsync(cancellationToken))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao único usuário Administrador (JWT Admin ou X-Admin-Key)." });
+
+        var users = await _userRepository.GetAllAsync(cancellationToken);
+        return Ok(users.Select(ToResponse).ToList());
+    }
+
+    // Perfil do usuário autenticado
+    [HttpGet("me")]
+    [Authorize]
+    [ProducesResponseType(typeof(UserAccountResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<UserAccountResponse>> Me(CancellationToken cancellationToken)
+    {
+        var username = User.FindFirstValue(ClaimTypes.Name);
+        if (string.IsNullOrWhiteSpace(username))
+            return NotFound(new { message = "Usuário não identificado no token." });
+
+        var user = await _userRepository.GetByUsernameAsync(username, cancellationToken);
+        if (user is null)
+            return NotFound(new { message = "Usuário não encontrado." });
+
+        return Ok(ToResponse(user));
+    }
+
+    // Atualiza preferências visuais vinculadas ao usuário (tema dark/light e localidade en-US/pt-BR/es-419)
+    [HttpPatch("me/preferences")]
+    [Authorize]
+    [Consumes("application/json")]
+    [ProducesResponseType(typeof(UserAccountResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<UserAccountResponse>> UpdateMyPreferences(
+        [FromBody] UpdateUserPreferencesRequest request,
+        CancellationToken cancellationToken)
+    {
+        var username = User.FindFirstValue(ClaimTypes.Name);
+        if (string.IsNullOrWhiteSpace(username))
+            return NotFound(new { message = "Usuário não identificado no token." });
+
+        var user = await _userRepository.GetByUsernameAsync(username, cancellationToken);
+        if (user is null)
+            return NotFound(new { message = "Usuário não encontrado." });
+
+        try
+        {
+            user.UpdatePreferences(request.PreferredTheme, request.PreferredLocale);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+
+        await _userRepository.UpdateAsync(user, cancellationToken);
+        return Ok(ToResponse(user));
+    }
+
+    // Alterar ou definir/gerar nova senha diretamente no perfil do usuário autenticado
+    [HttpPost("me/password")]
+    [Authorize]
+    [Consumes("application/json")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> ChangeMyPassword(
+        [FromBody] ChangeMyPasswordRequest request,
+        CancellationToken cancellationToken)
+    {
+        var username = User.FindFirstValue(ClaimTypes.Name);
+        if (string.IsNullOrWhiteSpace(username))
+            return Unauthorized(new { message = "Usuário não identificado no token." });
+
+        var user = await _userRepository.GetByUsernameAsync(username, cancellationToken);
+        if (user is null)
+            return NotFound(new { message = "Usuário não encontrado." });
+
+        if (string.IsNullOrWhiteSpace(request.NewPassword) || request.NewPassword.Trim().Length < 8)
+            return BadRequest(new { message = "A nova senha deve ter pelo menos 8 caracteres." });
+
+        if (!string.IsNullOrWhiteSpace(request.CurrentPassword) &&
+            !PasswordHasher.Verify(request.CurrentPassword, user.PasswordHash))
+        {
+            return BadRequest(new { message = "Senha atual incorreta." });
+        }
+
+        user.UpdatePasswordHash(PasswordHasher.Hash(request.NewPassword.Trim()));
+        await _userRepository.UpdateAsync(user, cancellationToken);
+
+        return Ok(new { message = "Senha atualizada com sucesso!" });
+    }
+
+    // Desvincular provedor social (google ou facebook) da conta autenticada
+    [HttpDelete("me/social/{provider}")]
+    [Authorize]
+    [ProducesResponseType(typeof(UserAccountResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<ActionResult<UserAccountResponse>> UnlinkSocial(
+        string provider,
+        CancellationToken cancellationToken)
+    {
+        var username = User.FindFirstValue(ClaimTypes.Name);
+        if (string.IsNullOrWhiteSpace(username))
+            return Unauthorized();
+
+        var user = await _userRepository.GetByUsernameAsync(username, cancellationToken);
+        if (user is null)
+            return NotFound();
+
+        try
+        {
+            user.UnlinkSocialAccount(provider);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+
+        await _userRepository.UpdateAsync(user, cancellationToken);
+        return Ok(ToResponse(user));
+    }
+
+    // Valida a chave única de Admin (X-Admin-Key)
+    [HttpGet("admin-key/verify")]
+    [AllowAnonymous]
+    [EnableRateLimiting("auth")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    public async Task<IActionResult> VerifyAdminKey(CancellationToken cancellationToken)
+    {
+        var suppliedKey = Request.Headers["X-Admin-Key"].FirstOrDefault();
+        if (string.IsNullOrWhiteSpace(suppliedKey))
+            return Unauthorized(new { valid = false, message = "Informe o header 'X-Admin-Key'." });
+
+        var admin = await _userRepository.GetSingleAdminAsync(cancellationToken);
+        if (admin is null || !PasswordHasher.Verify(suppliedKey, admin.AdminKeyHash))
+            return Unauthorized(new { valid = false, message = "Chave de administrador inválida." });
+
+        return Ok(new
+        {
+            valid = true,
+            adminUserId = admin.Id,
+            adminUsername = admin.Username,
+            singleAdminEnforced = true
+        });
+    }
+
+    // Ativar / desativar usuário comum (somente Administrador único)
+    [HttpPatch("{id:guid}/status")]
+    [AllowAnonymous]
+    [Consumes("application/json")]
+    [ProducesResponseType(typeof(UserAccountResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<UserAccountResponse>> UpdateStatus(
+        Guid id,
+        [FromBody] UpdateUserStatusRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!await IsAuthorizedSingleAdminAsync(cancellationToken))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao único usuário Administrador." });
+
+        var user = await _userRepository.GetByIdAsync(id, cancellationToken);
+        if (user is null)
+            return NotFound();
+
+        if (user.IsAdmin && !request.IsActive)
+            return Conflict(new { message = "Não é permitido desativar o único usuário Administrador." });
+
+        user.SetActive(request.IsActive);
+        await _userRepository.UpdateAsync(user, cancellationToken);
+        return Ok(ToResponse(user));
+    }
+
+    // Alterar plano do usuário (Free / Standard / Pro) — controla prioridade na fila RabbitMQ
+    [HttpPatch("{id:guid}/plan")]
+    [AllowAnonymous]
+    [Consumes("application/json")]
+    [ProducesResponseType(typeof(UserAccountResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<UserAccountResponse>> UpdatePlan(
+        Guid id,
+        [FromBody] UpdateUserPlanRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!await IsAuthorizedSingleAdminAsync(cancellationToken))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao único usuário Administrador." });
+
+        var user = await _userRepository.GetByIdAsync(id, cancellationToken);
+        if (user is null)
+            return NotFound();
+
+        user.UpdatePlanTier(request.PlanTier);
+        await _userRepository.UpdateAsync(user, cancellationToken);
+        return Ok(ToResponse(user));
+    }
+
+    // Saldo e extrato de créditos do usuário autenticado
+    [HttpGet("me/credits")]
+    [Authorize]
+    [ProducesResponseType(typeof(UserCreditsSummaryResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<UserCreditsSummaryResponse>> GetMyCredits(
+        [FromQuery] int limit = 50,
+        CancellationToken cancellationToken = default)
+    {
+        var username = User.FindFirstValue(ClaimTypes.Name);
+        if (string.IsNullOrWhiteSpace(username))
+            return NotFound(new { message = "Usuário não identificado no token." });
+
+        var user = await _userRepository.GetByUsernameAsync(username, cancellationToken);
+        if (user is null)
+            return NotFound(new { message = "Usuário não encontrado." });
+
+        var transactions = await _creditTransactionRepository.GetByUserIdAsync(user.Id, limit, cancellationToken);
+        return Ok(new UserCreditsSummaryResponse(
+            user.Id,
+            user.Username,
+            user.PlanTier,
+            user.PlanTier.ToRabbitMqPriority(),
+            user.CreditBalance,
+            transactions.Select(ToCreditResponse).ToList()));
+    }
+
+    // Debita créditos do usuário autenticado (retorna 402 Payment Required se saldo insuficiente)
+    [HttpPost("me/credits/consume")]
+    [Authorize]
+    [Consumes("application/json")]
+    [ProducesResponseType(typeof(CreditTransactionResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status402PaymentRequired)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<CreditTransactionResponse>> ConsumeMyCredits(
+        [FromBody] ConsumeCreditsRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request.Amount <= 0)
+            return BadRequest(new { message = "A quantidade de créditos a consumir deve ser maior que zero." });
+
+        if (string.IsNullOrWhiteSpace(request.Reason))
+            return BadRequest(new { message = "Informe o motivo do consumo de créditos." });
+
+        var username = User.FindFirstValue(ClaimTypes.Name);
+        if (string.IsNullOrWhiteSpace(username))
+            return NotFound(new { message = "Usuário não identificado no token." });
+
+        var user = await _userRepository.GetByUsernameAsync(username, cancellationToken);
+        if (user is null)
+            return NotFound(new { message = "Usuário não encontrado." });
+
+        if (!string.IsNullOrWhiteSpace(request.ExternalReference) &&
+            await _creditTransactionRepository.ExistsByExternalReferenceAsync(request.ExternalReference, cancellationToken))
+            return Conflict(new { message = $"Transação com referência externa '{request.ExternalReference}' já foi processada." });
+
+        if (!user.HasSufficientCredits(request.Amount))
+            return StatusCode(StatusCodes.Status402PaymentRequired, new
+            {
+                error = "insufficient_credits",
+                message = "Saldo de créditos insuficiente para realizar esta operação.",
+                availableCredits = user.CreditBalance,
+                requiredCredits = request.Amount
+            });
+
+        var tx = user.ConsumeCredits(request.Amount, request.Reason, request.ExternalReference);
+        await _userRepository.UpdateAsync(user, cancellationToken);
+        await _creditTransactionRepository.AddAsync(tx, cancellationToken);
+
+        return Ok(ToCreditResponse(tx));
+    }
+
+    // Saldo e extrato de créditos de qualquer usuário (somente Administrador único)
+    [HttpGet("{id:guid}/credits")]
+    [AllowAnonymous]
+    [ProducesResponseType(typeof(UserCreditsSummaryResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<ActionResult<UserCreditsSummaryResponse>> GetUserCreditsByAdmin(
+        Guid id,
+        [FromQuery] int limit = 50,
+        CancellationToken cancellationToken = default)
+    {
+        if (!await IsAuthorizedSingleAdminAsync(cancellationToken))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao único usuário Administrador." });
+
+        var user = await _userRepository.GetByIdAsync(id, cancellationToken);
+        if (user is null)
+            return NotFound();
+
+        var transactions = await _creditTransactionRepository.GetByUserIdAsync(user.Id, limit, cancellationToken);
+        return Ok(new UserCreditsSummaryResponse(
+            user.Id,
+            user.Username,
+            user.PlanTier,
+            user.PlanTier.ToRabbitMqPriority(),
+            user.CreditBalance,
+            transactions.Select(ToCreditResponse).ToList()));
+    }
+
+    // Conceder/recarregar créditos para um usuário (somente Administrador único ou webhook autenticado via X-Admin-Key)
+    [HttpPost("{id:guid}/credits/grant")]
+    [AllowAnonymous]
+    [Consumes("application/json")]
+    [ProducesResponseType(typeof(CreditTransactionResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<ActionResult<CreditTransactionResponse>> GrantCreditsByAdmin(
+        Guid id,
+        [FromBody] GrantCreditsRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!await IsAuthorizedSingleAdminAsync(cancellationToken))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao único usuário Administrador." });
+
+        if (request.Amount <= 0)
+            return BadRequest(new { message = "A quantidade de créditos deve ser maior que zero." });
+
+        if (request.Type == CreditTransactionType.Consumption)
+            return BadRequest(new { message = "Use o endpoint de consumo para debitar créditos." });
+
+        var user = await _userRepository.GetByIdAsync(id, cancellationToken);
+        if (user is null)
+            return NotFound();
+
+        if (!string.IsNullOrWhiteSpace(request.ExternalReference) &&
+            await _creditTransactionRepository.ExistsByExternalReferenceAsync(request.ExternalReference, cancellationToken))
+            return Conflict(new { message = $"Transação com referência externa '{request.ExternalReference}' já foi processada." });
+
+        var reason = string.IsNullOrWhiteSpace(request.Reason) ? "Recarga de créditos" : request.Reason;
+        var tx = user.AddCredits(request.Amount, request.Type, reason, request.ExternalReference);
+        await _userRepository.UpdateAsync(user, cancellationToken);
+        await _creditTransactionRepository.AddAsync(tx, cancellationToken);
+
+        return Ok(ToCreditResponse(tx));
+    }
+
+    private async Task<ActionResult<UserAccountResponse>> CreateUserInternalAsync(
+        string username,
+        string email,
+        string password,
+        bool isAdmin,
+        UserPlanTier planTier,
+        int? initialCredits,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(username) || username.Trim().Length < 3)
+            return BadRequest(new { message = "Username deve ter pelo menos 3 caracteres." });
+
+        if (string.IsNullOrWhiteSpace(email) || !email.Contains('@'))
+            return BadRequest(new { message = "Informe um e-mail válido." });
+
+        if (string.IsNullOrWhiteSpace(password) || password.Length < 6)
+            return BadRequest(new { message = "A senha deve ter pelo menos 6 caracteres." });
+
+        if (isAdmin && await _userRepository.AnyAdminExistsAsync(cancellationToken))
+            return Conflict(new { message = "Somente um único usuário pode possuir privilégios e chave de Administrador." });
+
+        if (await _userRepository.GetByUsernameAsync(username, cancellationToken) is not null)
+            return Conflict(new { message = $"O usuário '{username}' já existe." });
+
+        if (await _userRepository.GetByEmailAsync(email, cancellationToken) is not null)
+            return Conflict(new { message = $"O e-mail '{email}' já está cadastrado." });
+
+        var scopes = string.Join(' ', OAuth2Scopes.StandardUserScopes);
+        var entity = new UserAccount(
+            username: username,
+            email: email,
+            passwordHash: PasswordHasher.Hash(password),
+            isAdmin: false,
+            allowedScopes: scopes,
+            adminKeyHash: null,
+            planTier: planTier,
+            initialCredits: initialCredits);
+
+        await _userRepository.AddAsync(entity, cancellationToken);
+
+        if (entity.CreditBalance > 0)
+        {
+            var initialTx = new CreditTransaction(
+                entity.Id,
+                CreditTransactionType.InitialGrant,
+                entity.CreditBalance,
+                entity.CreditBalance,
+                $"Créditos iniciais do plano {entity.PlanTier}");
+            await _creditTransactionRepository.AddAsync(initialTx, cancellationToken);
+        }
+
+        return CreatedAtAction(nameof(Me), new { id = entity.Id }, ToResponse(entity));
+    }
+
+    private async Task<bool> IsAuthorizedSingleAdminAsync(CancellationToken cancellationToken)
+    {
+        // 1. Verifica header X-Admin-Key contra o hash da chave única do Admin no banco
+        var suppliedKey = Request.Headers["X-Admin-Key"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(suppliedKey))
+        {
+            var admin = await _userRepository.GetSingleAdminAsync(cancellationToken);
+            if (admin is not null && PasswordHasher.Verify(suppliedKey, admin.AdminKeyHash))
+                return true;
+        }
+
+        // 2. Verifica JWT autenticado com role Admin e escopo users.manage
+        if (User.Identity?.IsAuthenticated == true &&
+            string.Equals(User.FindFirstValue(ClaimTypes.Role), "Admin", StringComparison.OrdinalIgnoreCase))
+        {
+            var username = User.FindFirstValue(ClaimTypes.Name);
+            if (!string.IsNullOrWhiteSpace(username))
+            {
+                var dbUser = await _userRepository.GetByUsernameAsync(username, cancellationToken);
+                return dbUser is { IsAdmin: true, IsActive: true };
+            }
+        }
+
+        return false;
+    }
+
+    private static UserAccountResponse ToResponse(UserAccount u) => new(
+        u.Id,
+        u.Username,
+        u.Email,
+        u.Role,
+        u.PlanTier,
+        u.PlanTier.ToRabbitMqPriority(),
+        u.CreditBalance,
+        u.PreferredTheme,
+        u.PreferredLocale,
+        u.IsAdmin,
+        HasAdminKey: u.IsAdmin && !string.IsNullOrWhiteSpace(u.AdminKeyHash),
+        AllowedScopes: u.GetScopesArray(),
+        IsActive: u.IsActive,
+        CreatedAtUtc: u.CreatedAtUtc,
+        GoogleConnected: !string.IsNullOrWhiteSpace(u.GoogleEmail),
+        GoogleEmail: u.GoogleEmail,
+        FacebookConnected: !string.IsNullOrWhiteSpace(u.FacebookEmail),
+        FacebookEmail: u.FacebookEmail);
+
+    private static CreditTransactionResponse ToCreditResponse(CreditTransaction t) => new(
+        t.Id,
+        t.Type,
+        t.Amount,
+        t.BalanceAfter,
+        t.Reason,
+        t.ExternalReference,
+        t.CreatedAtUtc);
+}

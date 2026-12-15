@@ -1,0 +1,309 @@
+name: myimgtools-prod
+
+services:
+  # ============================================================================
+  # NGINX REVERSE PROXY (PORTA ISOLADA PARA CONVIVER COM OUTRAS APIS NO SERVIDOR)
+  # ============================================================================
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: myimgtools-prod-nginx
+    restart: unless-stopped
+    mem_limit: 128m
+    depends_on:
+      - mainapi
+    ports:
+      - "${NGINX_HTTP_PORT:-8090}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - myimgtools_net
+
+  # ============================================================================
+  # INFRAESTRUTURA INTERNA (SEM PORTAS EXPOSTAS PUBLICAMENTE)
+  # ============================================================================
+  postgres:
+    image: postgres:17-alpine
+    container_name: myimgtools-prod-postgres
+    restart: unless-stopped
+    mem_limit: 768m
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=256MB"
+      - "-c"
+      - "effective_cache_size=512MB"
+      - "-c"
+      - "work_mem=8MB"
+      - "-c"
+      - "max_connections=80"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - myimgtools_prod_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - myimgtools_net
+
+  redis:
+    build:
+      context: .
+      dockerfile: src/RedisCache/Dockerfile
+    container_name: myimgtools-prod-redis
+    restart: unless-stopped
+    mem_limit: 320m
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD}", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - myimgtools_prod_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - myimgtools_net
+
+  rabbitmq:
+    build:
+      context: .
+      dockerfile: src/RabbitMqBroker/Dockerfile
+    container_name: myimgtools-prod-rabbitmq
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    volumes:
+      - myimgtools_prod_rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - myimgtools_net
+
+  aineuralengine:
+    build:
+      context: .
+      dockerfile: src/AiNeuralEngine/Dockerfile
+    container_name: myimgtools-prod-neural-engine
+    restart: unless-stopped
+    mem_limit: 1536m
+    environment:
+      U2NET_HOME: /models
+      REMBG_DEFAULT_MODEL: birefnet-general-lite
+    volumes:
+      - myimgtools_prod_ai_models:/models
+    networks:
+      - myimgtools_net
+
+  # ============================================================================
+  # API PRINCIPAL (GATEWAY + AUTH + BILLING + BIBLIOTECA + FLYERS)
+  # ============================================================================
+  mainapi:
+    build:
+      context: .
+      dockerfile: src/MainApi/Dockerfile
+    container_name: myimgtools-prod-mainapi
+    restart: unless-stopped
+    mem_limit: 768m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8080
+      ConnectionStrings__DefaultConnection: Host=postgres;Port=5432;Database=${POSTGRES_DB};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}
+      Redis__Host: redis
+      Redis__Port: "6379"
+      Redis__Password: ${REDIS_PASSWORD}
+      Redis__DefaultTtlMinutes: "15"
+      RabbitMq__HostName: rabbitmq
+      RabbitMq__Port: "5672"
+      RabbitMq__UserName: ${RABBITMQ_USER}
+      RabbitMq__Password: ${RABBITMQ_PASSWORD}
+      RabbitMq__QueueName: myimgtools.jobs.priority
+      RabbitMq__MaxPriority: "10"
+      RabbitMq__WorkerConcurrency: "3"
+      Gateway__PresetsCatalogBaseUrl: http://presetscatalogapi:8081
+      Gateway__MediaProcessorBaseUrl: http://mediaprocessorapi:8082
+      Gateway__AiImageStudioBaseUrl: http://aiimagestudioapi:8083
+      Gateway__ImageConverterBaseUrl: http://imageconverterapi:8084
+      OAuth2__Issuer: ${OAUTH2_ISSUER}
+      OAuth2__Audience: ${OAUTH2_AUDIENCE}
+      OAuth2__SecretKey: ${OAUTH2_SECRET_KEY}
+      OAuth2__AdminApiKey: ${OAUTH2_ADMIN_API_KEY}
+      OAuth2__AdminAccounts__0__Username: ${ADMIN_RODRIGO_USERNAME}
+      OAuth2__AdminAccounts__0__Email: ${ADMIN_RODRIGO_EMAIL}
+      OAuth2__AdminAccounts__0__Password: ${ADMIN_RODRIGO_PASSWORD}
+      OAuth2__AdminAccounts__1__Username: ${ADMIN_GABRIELA_USERNAME}
+      OAuth2__AdminAccounts__1__Email: ${ADMIN_GABRIELA_EMAIL}
+      OAuth2__AdminAccounts__1__Password: ${ADMIN_GABRIELA_PASSWORD}
+      OAuth2__Clients__0__ClientId: myimgtools-studio
+      OAuth2__Clients__0__ClientSecret: ${OAUTH2_STUDIO_CLIENT_SECRET}
+      OAuth2__Clients__1__ClientId: presets-catalog-collector
+      OAuth2__Clients__1__ClientSecret: ${OAUTH2_CATALOG_CLIENT_SECRET}
+      OAuth2__Clients__2__ClientId: media-processor-service
+      OAuth2__Clients__2__ClientSecret: ${OAUTH2_MEDIA_CLIENT_SECRET}
+      Stripe__SecretKey: ${STRIPE_SECRET_KEY:-}
+      Stripe__PublishableKey: ${STRIPE_PUBLISHABLE_KEY:-}
+      Stripe__WebhookSecret: ${STRIPE_WEBHOOK_SECRET:-}
+      Stripe__SuccessUrl: ${STRIPE_SUCCESS_URL}
+      Stripe__CancelUrl: ${STRIPE_CANCEL_URL}
+      SocialAuth__GoogleClientId: ${GOOGLE_CLIENT_ID:-}
+      SocialAuth__GoogleClientSecret: ${GOOGLE_CLIENT_SECRET:-}
+      SocialAuth__GoogleRedirectUri: ${GOOGLE_REDIRECT_URI}
+      SocialAuth__FacebookAppId: ${FACEBOOK_APP_ID:-}
+      SocialAuth__FacebookAppSecret: ${FACEBOOK_APP_SECRET:-}
+      SocialAuth__FacebookRedirectUri: ${FACEBOOK_REDIRECT_URI}
+      Cors__AllowedOrigins: ${CORS_ALLOWED_ORIGINS}
+    networks:
+      - myimgtools_net
+
+  # ============================================================================
+  # MICROSERVIÇOS INTERNOS (ACESSADOS APENAS PELO GATEWAY DA MAINAPI)
+  # ============================================================================
+  presetscatalogapi:
+    build:
+      context: .
+      dockerfile: src/PresetsCatalogApi/Dockerfile
+    container_name: myimgtools-prod-presets-catalog
+    restart: unless-stopped
+    mem_limit: 256m
+    depends_on:
+      - mainapi
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8081
+      OAuth2__Issuer: ${OAUTH2_ISSUER}
+      OAuth2__Audience: ${OAUTH2_AUDIENCE}
+      OAuth2__SecretKey: ${OAUTH2_SECRET_KEY}
+      AiCollector__MainApiBaseUrl: http://mainapi:8080
+      AiCollector__OAuthClientSecret: ${OAUTH2_CATALOG_CLIENT_SECRET}
+      AiCollector__ApiKey: ${GEMINI_API_KEY:-}
+      AiCollector__EnableScheduledSync: "true"
+      AiCollector__SyncIntervalDays: "7"
+      AiCollector__RunOnStartup: "false"
+    networks:
+      - myimgtools_net
+
+  mediaprocessorapi:
+    build:
+      context: .
+      dockerfile: src/MediaProcessorApi/Dockerfile
+    container_name: myimgtools-prod-media-processor
+    restart: unless-stopped
+    mem_limit: 768m
+    depends_on:
+      - mainapi
+    volumes:
+      - myimgtools_prod_media_storage:/app/storage
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8082
+      OAuth2__Issuer: ${OAUTH2_ISSUER}
+      OAuth2__Audience: ${OAUTH2_AUDIENCE}
+      OAuth2__SecretKey: ${OAUTH2_SECRET_KEY}
+      MediaProcessor__MainApiBaseUrl: http://mainapi:8080
+      MediaProcessor__StoragePath: /app/storage
+      CloudflareR2__AccountId: ${R2_ACCOUNT_ID}
+      CloudflareR2__ServiceUrl: ${R2_SERVICE_URL}
+      CloudflareR2__BucketName: ${R2_BUCKET_NAME}
+      CloudflareR2__AccessKeyId: ${R2_ACCESS_KEY_ID:-}
+      CloudflareR2__SecretAccessKey: ${R2_SECRET_ACCESS_KEY:-}
+      CloudflareR2__LocalFallbackPath: /app/storage
+    networks:
+      - myimgtools_net
+
+  aiimagestudioapi:
+    build:
+      context: .
+      dockerfile: src/AiImageStudioApi/Dockerfile
+    container_name: myimgtools-prod-ai-studio
+    restart: unless-stopped
+    mem_limit: 512m
+    depends_on:
+      - mainapi
+      - aineuralengine
+    volumes:
+      - myimgtools_prod_ai_storage:/app/storage
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8083
+      OAuth2__Issuer: ${OAUTH2_ISSUER}
+      OAuth2__Audience: ${OAUTH2_AUDIENCE}
+      OAuth2__SecretKey: ${OAUTH2_SECRET_KEY}
+      AiStudio__MainApiBaseUrl: http://mainapi:8080
+      AiStudio__StoragePath: /app/storage
+      AiStudio__LocalNeuralEngineUrl: http://aineuralengine:5000
+      AiStudio__LocalNeuralDefaultModel: birefnet-general-lite
+      CloudflareR2__AccountId: ${R2_ACCOUNT_ID}
+      CloudflareR2__ServiceUrl: ${R2_SERVICE_URL}
+      CloudflareR2__BucketName: ${R2_BUCKET_NAME}
+      CloudflareR2__AccessKeyId: ${R2_ACCESS_KEY_ID:-}
+      CloudflareR2__SecretAccessKey: ${R2_SECRET_ACCESS_KEY:-}
+      CloudflareR2__LocalFallbackPath: /app/storage
+      AiStudio__PhotoroomApiKey: ${PHOTOROOM_API_KEY:-}
+      AiStudio__FalAiApiKey: ${FAL_API_KEY:-}
+      AiStudio__GeminiApiKey: ${GEMINI_API_KEY:-}
+      AiStudio__OpenAiApiKey: ${OPENAI_API_KEY:-}
+      AiStudio__OpenAiModel: ${OPENAI_MODEL:-gpt-4o-mini}
+      AiStudio__PixabayApiKey: ${PIXABAY_API_KEY:-}
+      AiStudio__CloudflareAiWorkerUrl: ${CLOUDFLARE_AI_WORKER_URL:-}
+      AiStudio__CloudflareAiWorkerApiKey: ${CLOUDFLARE_AI_WORKER_API_KEY:-}
+      AiStudio__CloudflareAiAccountId: ${CLOUDFLARE_AI_ACCOUNT_ID:-${R2_ACCOUNT_ID:-}}
+      AiStudio__CloudflareAiApiToken: ${CLOUDFLARE_AI_API_TOKEN:-${R2_API_TOKEN:-}}
+      AiStudio__CloudflareAiImageModel: ${CLOUDFLARE_AI_IMAGE_MODEL:-@cf/black-forest-labs/flux-1-schnell}
+    networks:
+      - myimgtools_net
+
+  imageconverterapi:
+    build:
+      context: .
+      dockerfile: src/ImageConverterApi/Dockerfile
+    container_name: myimgtools-prod-image-converter
+    restart: unless-stopped
+    mem_limit: 512m
+    depends_on:
+      - mainapi
+    volumes:
+      - myimgtools_prod_converter_storage:/app/storage
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:8084
+      OAuth2__Issuer: ${OAUTH2_ISSUER}
+      OAuth2__Audience: ${OAUTH2_AUDIENCE}
+      OAuth2__SecretKey: ${OAUTH2_SECRET_KEY}
+      ImageConverter__MainApiBaseUrl: http://mainapi:8080
+      ImageConverter__StoragePath: /app/storage
+      CloudflareR2__AccountId: ${R2_ACCOUNT_ID}
+      CloudflareR2__ServiceUrl: ${R2_SERVICE_URL}
+      CloudflareR2__BucketName: ${R2_BUCKET_NAME}
+      CloudflareR2__AccessKeyId: ${R2_ACCESS_KEY_ID:-}
+      CloudflareR2__SecretAccessKey: ${R2_SECRET_ACCESS_KEY:-}
+      CloudflareR2__LocalFallbackPath: /app/storage
+    networks:
+      - myimgtools_net
+
+networks:
+  myimgtools_net:
+    driver: bridge
+
+volumes:
+  myimgtools_prod_pgdata:
+  myimgtools_prod_redis:
+  myimgtools_prod_rabbitmq:
+  myimgtools_prod_media_storage:
+  myimgtools_prod_ai_storage:
+  myimgtools_prod_ai_models:
+  myimgtools_prod_converter_storage:

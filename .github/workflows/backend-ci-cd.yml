@@ -1,0 +1,90 @@
+name: Backend CI/CD (Docker + Nginx)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build, Testes Unitários e Validação Docker
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar .NET 11
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "11.0.x"
+          dotnet-quality: "preview"
+
+      - name: Restaurar dependências
+        run: dotnet restore MyImgTools.slnx
+
+      - name: Compilar solução (Release)
+        run: dotnet build MyImgTools.slnx -c Release --no-restore
+
+      - name: Executar testes unitários
+        run: dotnet test MyImgTools.slnx -c Release --no-build --verbosity normal
+
+      - name: Validar sintaxe do docker-compose.yml
+        run: |
+          cp .env.example .env
+          docker compose config -q
+          rm -f .env
+
+  deploy:
+    name: Deploy Isolado no Servidor (Docker Compose + Nginx)
+    needs: build-and-test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Deploy remoto via SSH (isolado no projeto myimgtools-prod, sem tocar em outras APIs)
+        if: ${{ secrets.SERVER_HOST != '' && (secrets.SERVER_SSH_PASSWORD != '' || secrets.SERVER_SSH_KEY != '') }}
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          GH_REPO_TOKEN: ${{ secrets.GH_REPO_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          APP_DIR: ${{ secrets.SERVER_APP_DIR || '/opt/myimgtools-backend' }}
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER || 'root' }}
+          password: ${{ secrets.SERVER_SSH_PASSWORD }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          envs: GH_REPO_TOKEN,GITHUB_REPOSITORY,APP_DIR
+          script: |
+            set -e
+            mkdir -p "$APP_DIR"
+            cd "$APP_DIR"
+
+            # Atualiza o repositório privado usando token somente leitura (se informado) ou SSH/credencial já configurada no servidor
+            if [ -n "$GH_REPO_TOKEN" ]; then
+              AUTH_URL="https://x-access-token:${GH_REPO_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+              if [ ! -d ".git" ]; then
+                git clone --branch main "$AUTH_URL" .
+              else
+                git remote set-url origin "$AUTH_URL"
+                git fetch origin main
+                git reset --hard origin/main
+              fi
+              # Remove o token da URL salva no .git/config por segurança
+              git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+            else
+              git fetch origin main
+              git reset --hard origin/main
+            fi
+
+            if [ ! -f ".env" ]; then
+              echo "ERRO: arquivo .env não encontrado em $APP_DIR. Crie-o localmente no servidor a partir de .env.example."
+              exit 1
+            fi
+
+            # Sobe APENAS o stack isolado myimgtools-prod (não interfere em nenhuma outra API/container do servidor)
+            docker compose -p myimgtools-prod up --build -d
+            docker compose -p myimgtools-prod ps

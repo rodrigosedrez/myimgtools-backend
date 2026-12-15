@@ -1,0 +1,27 @@
+# Segredos e variáveis de ambiente (NUNCA versionar!)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.pfx
+
+# Build & IDE .NET
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.log
+
+# Storage local e modelos pesados
+storage/
+*.onnx
+*.db
+*.sqlite
+*.sqlite3
+
+# OS
+.DS_Store
+Thumbs.db
