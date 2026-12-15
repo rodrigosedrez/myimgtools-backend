@@ -554,9 +554,16 @@ static async Task<IResult> ExecuteAiOperationAsync(
 
     using var ms = new MemoryStream();
     await file.CopyToAsync(ms, ct);
-    var sourceBytes = ms.ToArray();
+    var sourceBytes = await AiImageEnhancerService.EnsureImageSharpReadableAsync(ms.ToArray(), file.FileName, ct);
 
     var (srcW, srcH) = enhancer.GetDimensions(sourceBytes);
+    if (srcW <= 0 || srcH <= 0)
+    {
+        return Results.BadRequest(new
+        {
+            message = "Formato de imagem não suportado ou arquivo corrompido. Envie uma imagem válida (PNG, JPG, WebP, AVIF, BMP, GIF)."
+        });
+    }
     var result = await action(sourceBytes);
 
     if (!result.Succeeded || result.OutputBytes is null)

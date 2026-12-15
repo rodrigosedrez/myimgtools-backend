@@ -100,9 +100,75 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
 
     public (int Width, int Height) GetDimensions(byte[] imageBytes)
     {
-        var info = Image.Identify(imageBytes)
-            ?? throw new InvalidOperationException("Não foi possível identificar a imagem enviada.");
-        return (info.Width, info.Height);
+        try
+        {
+            var info = Image.Identify(imageBytes);
+            if (info is not null)
+                return (info.Width, info.Height);
+        }
+        catch
+        {
+            // Formatos fora do ImageSharp (ex.: AVIF, HEIC, ICO, SVG) serão normalizados ou tratados como 0x0
+        }
+
+        return (0, 0);
+    }
+
+    public static async Task<byte[]> EnsureImageSharpReadableAsync(byte[] sourceBytes, string fileName, CancellationToken ct = default)
+    {
+        try
+        {
+            if (Image.Identify(sourceBytes) is not null)
+                return sourceBytes;
+        }
+        catch
+        {
+            // Tenta transcodificação automática via FFmpeg para PNG (suporta AVIF, HEIC, WebP animado, ICO, etc.)
+        }
+
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"myimg_norm_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        try
+        {
+            var ext = Path.GetExtension(fileName);
+            if (string.IsNullOrWhiteSpace(ext) || ext.Length > 10) ext = ".img";
+            var inPath = Path.Combine(tmpDir, $"input{ext}");
+            var outPath = Path.Combine(tmpDir, "output.png");
+            await File.WriteAllBytesAsync(inPath, sourceBytes, ct);
+
+            using var proc = new System.Diagnostics.Process
+            {
+                StartInfo = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "ffmpeg",
+                    Arguments = $"-y -loglevel error -i \"{inPath}\" -frames:v 1 \"{outPath}\"",
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+            };
+            proc.Start();
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(15));
+            await proc.WaitForExitAsync(cts.Token);
+
+            if (proc.ExitCode == 0 && File.Exists(outPath))
+            {
+                var pngBytes = await File.ReadAllBytesAsync(outPath, ct);
+                if (pngBytes.Length > 64)
+                    return pngBytes;
+            }
+        }
+        catch
+        {
+            // Se FFmpeg também não conseguir, mantém os bytes originais para retornar 400 limpo
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, true); } catch { }
+        }
+
+        return sourceBytes;
     }
 
     // 1. Remoção de Fundo Híbrida: Photoroom (Cloud Pro) -> Neural Local rembg ONNX (Custo $0) -> Fallback Local
