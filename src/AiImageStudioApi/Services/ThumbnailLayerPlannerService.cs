@@ -61,7 +61,8 @@ public sealed record GenerateLayerImageRequest(
     int Width = 1280,
     int Height = 720,
     bool RemoveBackground = false,
-    string? ImageProvider = null);
+    string? ImageProvider = null,
+    string? QualityTier = null);
 
 public sealed record GenerateLayerImageResponse(
     string Prompt,
@@ -212,9 +213,30 @@ public sealed partial class ThumbnailLayerPlannerService : IThumbnailLayerPlanne
         string contentType = "image/webp";
         string providerUsed = "Renderizador Procedural Local ($0)";
         var requestedProvider = (request.ImageProvider ?? "auto").Trim().ToLowerInvariant();
+        var qualityTier = (request.QualityTier ?? "draft").Trim().ToLowerInvariant();
 
-        // 0. OpenAI Image (quando selecionado explicitamente e OPENAI_API_KEY configurada)
-        if (requestedProvider == "openai" && !string.IsNullOrWhiteSpace(_runtimeConfig.OpenAiApiKey))
+        // Roteamento inteligente de 2 camadas (estratégia de margem):
+        // - draft (Free / tentativas de teste): Cloudflare FLUX.1 [schnell] (~$0.003/img)
+        // - pro (Paid / arte final): fal.ai (FLUX.1 [dev], FLUX 1.1 Pro, Ideogram 2a Turbo, Recraft V3) com fallback automático para FLUX HQ 8 steps
+        if (requestedProvider == "auto" && qualityTier == "pro" && _runtimeConfig.FalAiConfigured)
+        {
+            requestedProvider = isSubject ? "fal-flux-dev" : "fal-ideogram";
+        }
+
+        // 0A. Motores Alta Qualidade via fal.ai (uma única FAL_API_KEY acessa FLUX dev/Pro, Ideogram 2a Turbo e Recraft V3)
+        if (requestedProvider.StartsWith("fal-", StringComparison.OrdinalIgnoreCase) && _runtimeConfig.FalAiConfigured)
+        {
+            var falResult = await TryGenerateWithFalAiAsync(requestedProvider, enrichedPrompt, width, height, cancellationToken);
+            if (falResult is not null)
+            {
+                imageBytes = falResult.Value.Bytes;
+                contentType = falResult.Value.ContentType;
+                providerUsed = falResult.Value.ProviderLabel;
+            }
+        }
+
+        // 0B. OpenAI Image (quando selecionado explicitamente e OPENAI_API_KEY configurada)
+        if (imageBytes is null && requestedProvider == "openai" && !string.IsNullOrWhiteSpace(_runtimeConfig.OpenAiApiKey))
         {
             try
             {
@@ -251,15 +273,19 @@ public sealed partial class ThumbnailLayerPlannerService : IThumbnailLayerPlanne
             }
         }
 
-        // 1. Cloudflare Workers AI (suporta seleção comparativa de modelo e passos)
+        // 1. Cloudflare Workers AI (Rascunho econômico 4 steps ou fallback HQ 8 steps quando Pro sem FAL_API_KEY)
         if (imageBytes is null && requestedProvider != "pollinations" && _cloudflareAi.IsConfigured)
         {
-            var (cfModelOverride, cfSteps, cfLabelSuffix) = requestedProvider switch
+            var effectiveCfMode = requestedProvider;
+            if (effectiveCfMode.StartsWith("fal-", StringComparison.OrdinalIgnoreCase) || (effectiveCfMode == "auto" && qualityTier == "pro"))
+                effectiveCfMode = "cloudflare-flux-hq";
+
+            var (cfModelOverride, cfSteps, cfLabelSuffix) = effectiveCfMode switch
             {
                 "cloudflare-flux-hq" => ((string?)null, 8, " [HQ 8 steps]"),
                 "cloudflare-sdxl" => ("@cf/stabilityai/stable-diffusion-xl-base-1.0", 8, " [SDXL Base]"),
                 "cloudflare-sdxl-lightning" => ("@cf/bytedance/stable-diffusion-xl-lightning", 4, " [SDXL Lightning]"),
-                _ => ((string?)null, 4, " [4 steps]")
+                _ => ((string?)null, 4, " [Rascunho 4 steps]")
             };
 
             var cfRes = await _cloudflareAi.GenerateImageAsync(enrichedPrompt, steps: cfSteps, cancellationToken, cfModelOverride);
@@ -355,6 +381,93 @@ public sealed partial class ThumbnailLayerPlannerService : IThumbnailLayerPlanne
             Height: outH,
             SizeBytes: imageBytes.Length,
             ElapsedMs: sw.ElapsedMilliseconds);
+    }
+
+    private async Task<(byte[] Bytes, string ContentType, string ProviderLabel)?> TryGenerateWithFalAiAsync(
+        string providerKey,
+        string prompt,
+        int width,
+        int height,
+        CancellationToken cancellationToken)
+    {
+        var (endpoint, label, payload) = providerKey switch
+        {
+            "fal-flux-pro" => (
+                "https://fal.run/fal-ai/flux-pro/v1.1",
+                "FLUX 1.1 Pro (Alta Qualidade)",
+                (object)new { prompt, image_size = new { width = Math.Clamp(width, 512, 1440), height = Math.Clamp(height, 512, 1440) }, output_format = "jpeg" }),
+            "fal-ideogram" => (
+                "https://fal.run/fal-ai/ideogram/v2a/turbo",
+                "Ideogram 2a Turbo (Design & Flyers)",
+                (object)new { prompt, aspect_ratio = ResolveAspectRatioLabel(width, height) }),
+            "fal-recraft" => (
+                "https://fal.run/fal-ai/recraft-v3",
+                "Recraft V3 (Design Comercial)",
+                (object)new { prompt, image_size = new { width = Math.Clamp(width, 512, 1024), height = Math.Clamp(height, 512, 1024) } }),
+            _ => (
+                "https://fal.run/fal-ai/flux/dev",
+                "FLUX.1 [dev] (Alta Qualidade)",
+                (object)new { prompt, image_size = new { width = Math.Clamp(width, 512, 1440), height = Math.Clamp(height, 512, 1440) }, num_inference_steps = 28 })
+        };
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpoint);
+            req.Headers.TryAddWithoutValidation("Authorization", $"Key {_runtimeConfig.FalAiApiKey}");
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(45));
+
+            using var resp = await _httpClient.SendAsync(req, cts.Token);
+            if (!resp.IsSuccessStatusCode)
+                return null;
+
+            var json = await resp.Content.ReadAsStringAsync(cts.Token);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            string? imageUrl = null;
+            if (root.TryGetProperty("images", out var imagesEl) && imagesEl.ValueKind == JsonValueKind.Array && imagesEl.GetArrayLength() > 0)
+            {
+                var first = imagesEl[0];
+                if (first.TryGetProperty("url", out var urlEl))
+                    imageUrl = urlEl.GetString();
+            }
+            else if (root.TryGetProperty("image", out var singleEl) && singleEl.TryGetProperty("url", out var singleUrlEl))
+            {
+                imageUrl = singleUrlEl.GetString();
+            }
+
+            if (string.IsNullOrWhiteSpace(imageUrl))
+                return null;
+
+            using var imgResp = await _httpClient.GetAsync(imageUrl, cts.Token);
+            if (!imgResp.IsSuccessStatusCode)
+                return null;
+
+            var bytes = await imgResp.Content.ReadAsByteArrayAsync(cts.Token);
+            if (bytes.Length < 2048)
+                return null;
+
+            var ct = imgResp.Content.Headers.ContentType?.MediaType ?? "image/jpeg";
+            return (bytes, ct, label);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string ResolveAspectRatioLabel(int width, int height)
+    {
+        if (width <= 0 || height <= 0) return "1:1";
+        var ratio = (double)width / height;
+        if (ratio > 1.5) return "16:9";
+        if (ratio > 1.15) return "4:3";
+        if (ratio < 0.65) return "9:16";
+        if (ratio < 0.88) return "4:5";
+        return "1:1";
     }
 
     public sealed record FactoredPromptResult(

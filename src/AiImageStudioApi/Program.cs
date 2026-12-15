@@ -456,16 +456,32 @@ aiGroup.MapPost("/thumbnail-plan", async (
     return Results.Ok(plan);
 }).RequireAuthorization("media.write").DisableAntiforgery();
 
-// 7. Geração / Pesquisa direta de imagem por IA para camada de Fundo ou Personagem (+ recorte BiRefNet opcional)
+// 7. Geração / Pesquisa direta de imagem por IA para camada de Fundo ou Personagem (+ recorte neural opcional)
 aiGroup.MapPost("/generate-layer", async (
     GenerateLayerImageRequest request,
+    System.Security.Claims.ClaimsPrincipal user,
     IThumbnailLayerPlannerService planner,
     CancellationToken ct) =>
 {
     if (string.IsNullOrWhiteSpace(request.Prompt))
         return Results.BadRequest(new { message = "Informe o campo 'prompt' com a cena ou objeto desejado." });
 
-    var generated = await planner.GenerateLayerImageAsync(request, ct);
+    var planClaim = user.FindFirst("plan_tier")?.Value ?? user.FindFirst("plan")?.Value ?? "Free";
+    var isPaidOrAdmin = string.Equals(planClaim, "Paid", StringComparison.OrdinalIgnoreCase)
+        || user.IsInRole("Admin")
+        || string.Equals(user.FindFirst("is_admin")?.Value, "true", StringComparison.OrdinalIgnoreCase);
+
+    var effectiveRequest = isPaidOrAdmin
+        ? request
+        : request with
+        {
+            QualityTier = "draft",
+            ImageProvider = string.Equals(request.ImageProvider, "pollinations", StringComparison.OrdinalIgnoreCase)
+                ? "pollinations"
+                : "cloudflare-flux"
+        };
+
+    var generated = await planner.GenerateLayerImageAsync(effectiveRequest, ct);
     return Results.Ok(generated);
 }).RequireAuthorization("media.write").DisableAntiforgery();
 
