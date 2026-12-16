@@ -134,7 +134,7 @@ public sealed class StripeBillingService : IStripeBillingService
 
         for (var i = 0; i < offer.SupportedPaymentMethods.Length; i++)
         {
-            fields.Add(new($"payment_method_types[{i}]", offer.SupportedPaymentMethods[i]));
+            fields.Add(new($"allowed_payment_method_types[{i}]", offer.SupportedPaymentMethods[i]));
         }
 
         return fields;
