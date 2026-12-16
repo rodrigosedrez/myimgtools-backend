@@ -56,7 +56,7 @@ public sealed class StripeBillingService : IStripeBillingService
                 Succeeded: false,
                 SessionId: null,
                 CheckoutUrl: null,
-                ErrorMessage: "Stripe não configurada. Defina STRIPE_SECRET_KEY no arquivo .env.");
+                ErrorMessage: "Erro de conexão com o serviço de pagamento. Tente novamente em instantes.");
         }
 
         var mode = offer.OfferType == BillingOfferType.Subscription ? "subscription" : "payment";
@@ -77,8 +77,7 @@ public sealed class StripeBillingService : IStripeBillingService
 
         if (!response.IsSuccessStatusCode)
         {
-            var stripeError = ExtractStripeError(body) ?? $"Stripe retornou HTTP {(int)response.StatusCode}.";
-            return new StripeCheckoutSessionResult(false, null, null, stripeError);
+            return new StripeCheckoutSessionResult(false, null, null, "Erro de conexão com o serviço de pagamento. Tente novamente em instantes.");
         }
 
         try

@@ -99,8 +99,8 @@ public class BillingController : ControllerBase
         {
             return StatusCode(StatusCodes.Status503ServiceUnavailable, new
             {
-                error = "stripe_not_configured",
-                message = "Stripe ainda não configurada neste ambiente. Defina STRIPE_SECRET_KEY no .env.",
+                error = "connection_error",
+                message = "Erro de conexão com o serviço de pagamento. Tente novamente em instantes.",
                 offer
             });
         }
@@ -114,7 +114,7 @@ public class BillingController : ControllerBase
             cancellationToken);
 
         if (!result.Succeeded || string.IsNullOrWhiteSpace(result.SessionId) || string.IsNullOrWhiteSpace(result.CheckoutUrl))
-            return BadRequest(new { error = "stripe_checkout_failed", message = result.ErrorMessage ?? "Não foi possível iniciar o checkout." });
+            return BadRequest(new { error = "connection_error", message = "Erro de conexão com o serviço de pagamento. Tente novamente em instantes." });
 
         return Ok(new CreateCheckoutResponse(
             result.SessionId,

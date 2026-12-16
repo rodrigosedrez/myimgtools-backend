@@ -327,7 +327,7 @@ public sealed class StockMediaGalleryService : IStockMediaGalleryService
                 PerPage: perPage,
                 TotalResults: 0,
                 FromCache: false,
-                Notice: "Chave PIXABAY_API_KEY não configurada no arquivo .env.",
+                Notice: "Erro de conexão com a galeria no momento. Tente novamente em instantes.",
                 Items: []);
         }
 
@@ -399,7 +399,7 @@ public sealed class StockMediaGalleryService : IStockMediaGalleryService
         catch (Exception ex)
         {
             _healthMonitor.MarkUnavailable($"Falha de rede: {ex.Message}");
-            return new StockGallerySearchResponse("pixabay", true, query, page, perPage, 0, false, $"Falha na busca: {ex.Message}", []);
+            return new StockGallerySearchResponse("pixabay", true, query, page, perPage, 0, false, "Erro de conexão com a galeria no momento. Tente novamente em instantes.", []);
         }
     }
 
