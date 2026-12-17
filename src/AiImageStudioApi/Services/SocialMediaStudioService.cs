@@ -9,9 +9,22 @@ namespace AiImageStudioApi.Services;
 
 public sealed record SocialTtsRequest(
     string Text,
-    string VoiceProfile = "pt_female",
+    string VoiceProfile = "",
     string Locale = "pt-BR",
     double Speed = 1.0);
+
+public sealed record SocialNarratorVoiceInfo(
+    string VoiceId,
+    string Name,
+    string Gender,
+    string UseCase,
+    string Accent,
+    string Description,
+    string PreviewUrl);
+
+public sealed record SocialNarratorCatalogResponse(
+    bool ElevenLabsConfigured,
+    IReadOnlyList<SocialNarratorVoiceInfo> Voices);
 
 public sealed record SocialAudioAssetResponse(
     string StorageKey,
@@ -72,6 +85,7 @@ public sealed record SocialVideoTrackSpec(
 
 public interface ISocialMediaStudioService
 {
+    Task<SocialNarratorCatalogResponse> GetNarratorVoicesAsync(CancellationToken ct = default);
     IReadOnlyList<FreeMusicTrackInfo> GetFreeMusicCatalog();
     Task<SocialAudioAssetResponse> GenerateTtsAsync(SocialTtsRequest request, CancellationToken ct = default);
     Task<SocialAudioAssetResponse> TransformVoiceAsync(byte[] audioBytes, string fileName, string targetVoice, CancellationToken ct = default);
@@ -118,113 +132,67 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         _cloudflareAi = cloudflareAi;
     }
 
+    private static readonly object _voicesCacheLock = new();
+    private static IReadOnlyList<SocialNarratorVoiceInfo>? _cachedVoices;
+    private static DateTime _cachedVoicesAtUtc = DateTime.MinValue;
+    private static string _cachedVoicesKeyHash = string.Empty;
+
     public IReadOnlyList<FreeMusicTrackInfo> GetFreeMusicCatalog() => FreeCatalog;
+
+    public async Task<SocialNarratorCatalogResponse> GetNarratorVoicesAsync(CancellationToken ct = default)
+    {
+        var keyFingerprint = _config.ElevenLabsConfigured
+            ? _config.ElevenLabsApiKey[^Math.Min(6, _config.ElevenLabsApiKey.Length)..]
+            : "public";
+
+        lock (_voicesCacheLock)
+        {
+            if (_cachedVoices is { Count: > 0 }
+                && string.Equals(_cachedVoicesKeyHash, keyFingerprint, StringComparison.Ordinal)
+                && (DateTime.UtcNow - _cachedVoicesAtUtc) < TimeSpan.FromMinutes(30))
+            {
+                return new SocialNarratorCatalogResponse(_config.ElevenLabsConfigured, _cachedVoices);
+            }
+        }
+
+        var list = await FetchOfficialElevenLabsVoicesAsync(ct);
+        if (list.Count > 0)
+        {
+            lock (_voicesCacheLock)
+            {
+                _cachedVoices = list;
+                _cachedVoicesAtUtc = DateTime.UtcNow;
+                _cachedVoicesKeyHash = keyFingerprint;
+            }
+        }
+
+        return new SocialNarratorCatalogResponse(_config.ElevenLabsConfigured, list);
+    }
 
     public async Task<SocialAudioAssetResponse> GenerateTtsAsync(SocialTtsRequest request, CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
         var text = (request.Text ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(text))
-            throw new ArgumentException("Informe o texto para gerar o áudio.");
+            throw new ArgumentException("Informe o texto para gerar a narração.");
         if (text.Length > 1500)
             text = text[..1500];
 
-        var speed = Math.Clamp(request.Speed, 0.7, 1.5);
-        byte[]? audioBytes = null;
-        string contentType = "audio/mpeg";
-        string ext = ".mp3";
-        string providerUsed = "Motor de Voz Local";
+        if (!_config.ElevenLabsConfigured)
+            throw new InvalidOperationException("O serviço de narração humana ainda não está ativado. Configure a chave da ElevenLabs para gerar áudios.");
 
-        // 0. ElevenLabs API Oficial (Padrão Ouro — 10 narradores humanos HD em PT-BR, EN-US e ES-419)
-        if (_config.ElevenLabsConfigured)
-        {
-            var directEl = await TryGenerateDirectElevenLabsTtsAsync(text, request.VoiceProfile, speed, ct);
-            if (directEl is not null)
-            {
-                audioBytes = directEl.Value.Bytes;
-                contentType = directEl.Value.ContentType;
-                ext = ".mp3";
-                providerUsed = "ElevenLabs Official (Multilingual v2)";
-            }
-        }
+        var voiceId = await ResolveValidatedElevenLabsVoiceIdAsync(request.VoiceProfile, ct);
+        var speed = Math.Clamp(request.Speed, 0.7, 1.2);
 
-        // 1. fal.ai ElevenLabs Multilingual v2 (Qualidade Estúdio Pro via fal.ai)
-        if (audioBytes is null && _config.FalAiConfigured)
-        {
-            var elResult = await TryGenerateFalElevenLabsTtsAsync(text, request.VoiceProfile, speed, ct);
-            if (elResult is not null)
-            {
-                audioBytes = elResult.Value.Bytes;
-                contentType = elResult.Value.ContentType;
-                ext = contentType.Contains("wav", StringComparison.OrdinalIgnoreCase) ? ".wav" : ".mp3";
-                providerUsed = "ElevenLabs Multilingual v2 (Pro)";
-            }
-        }
+        var directEl = await TryGenerateDirectElevenLabsTtsAsync(text, voiceId, speed, ct);
+        if (directEl is null)
+            throw new InvalidOperationException("Não foi possível gerar a narração com o narrador selecionado. Verifique o saldo ou a chave da ElevenLabs.");
 
-        // 2. fal.ai Kokoro TTS (fallback econômico neural)
-        if (audioBytes is null && _config.FalAiConfigured)
-        {
-            var falResult = await TryGenerateFalKokoroTtsAsync(text, request.VoiceProfile, request.Locale, speed, ct);
-            if (falResult is not null)
-            {
-                audioBytes = falResult.Value.Bytes;
-                contentType = falResult.Value.ContentType;
-                ext = contentType.Contains("wav", StringComparison.OrdinalIgnoreCase) ? ".wav" : ".mp3";
-                providerUsed = "Kokoro Neural TTS";
-            }
-        }
-
-        // 2. OpenAI Neural TTS (tts-1) quando configurado
-        if (audioBytes is null && _config.OpenAiConfigured)
-        {
-            var oaResult = await TryGenerateOpenAiTtsAsync(text, request.VoiceProfile, speed, ct);
-            if (oaResult is not null)
-            {
-                audioBytes = oaResult.Value.Bytes;
-                contentType = oaResult.Value.ContentType;
-                ext = ".mp3";
-                providerUsed = "OpenAI Neural TTS";
-            }
-        }
-
-        // 3. Microsoft Edge Neural TTS (vozes neurais humanas reais em PT-BR, EN-US e ES-419 — gratuito e cristalino)
-        if (audioBytes is null)
-        {
-            var edgeBytes = await TryGenerateEdgeNeuralTtsAsync(text, request.VoiceProfile, request.Locale, speed, ct);
-            if (edgeBytes is { Length: > 256 })
-            {
-                audioBytes = edgeBytes;
-                contentType = "audio/mpeg";
-                ext = ".mp3";
-                providerUsed = "Neural Voice HD";
-            }
-        }
-
-        // 4. Fallback Cloudflare Workers AI MeloTTS (EN/ES)
-        if (audioBytes is null && !string.IsNullOrWhiteSpace(_config.CloudflareAiAccountId) && !string.IsNullOrWhiteSpace(_config.CloudflareAiApiToken))
-        {
-            var cfResult = await TryGenerateCloudflareTtsAsync(text, request.Locale, ct);
-            if (cfResult is not null)
-            {
-                audioBytes = cfResult.Value.Bytes;
-                contentType = cfResult.Value.ContentType;
-                ext = ".mp3";
-                providerUsed = "Cloudflare Neural TTS";
-            }
-        }
-
-        // 5. Fallback offline com fala real via espeak-ng (nunca gera bipe inaudível)
-        var estDuration = Math.Clamp(Math.Round(text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length / (2.4 * speed), 1), 2.0, 45.0);
-        if (audioBytes is null)
-        {
-            audioBytes = await SynthesizeOfflineEspeakMp3Async(text, request.VoiceProfile, request.Locale, speed, ct);
-            contentType = "audio/mpeg";
-            ext = ".mp3";
-            providerUsed = "Voz Local Offline";
-        }
-
-        var actualDuration = await ProbeMediaDurationAsync(audioBytes, ext, estDuration, ct);
-        var fileName = $"social_tts_{DateTime.UtcNow:HHmmss}{ext}";
+        var audioBytes = directEl.Value.Bytes;
+        var contentType = directEl.Value.ContentType;
+        var estDuration = Math.Clamp(Math.Round(text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length / (2.4 * speed), 1), 2.0, 60.0);
+        var actualDuration = await ProbeMediaDurationAsync(audioBytes, ".mp3", estDuration, ct);
+        var fileName = $"social_narrator_{DateTime.UtcNow:HHmmss}.mp3";
         var stored = await _storage.SaveAsync("ai/social-audio", fileName, audioBytes, contentType, ct);
 
         sw.Stop();
@@ -235,7 +203,7 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
             ContentType: contentType,
             DurationSeconds: Math.Round(actualDuration, 2),
             SizeBytes: audioBytes.Length,
-            ProviderUsed: providerUsed,
+            ProviderUsed: "ElevenLabs Official (Multilingual v2)",
             ElapsedMs: sw.ElapsedMilliseconds);
     }
 
@@ -245,79 +213,28 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         if (audioBytes is null || audioBytes.Length == 0)
             throw new ArgumentException("Envie um arquivo de áudio válido.");
 
-        var normalizedTarget = (targetVoice ?? "announcer").Trim().ToLowerInvariant();
+        if (!_config.ElevenLabsConfigured)
+            throw new InvalidOperationException("O serviço de alteração de narrador ainda não está ativado. Configure a chave da ElevenLabs.");
 
-        // 1. ElevenLabs Speech-to-Speech Oficial (troca de voz 100% humana preservando ritmo e emoção!)
-        if (_config.ElevenLabsConfigured && normalizedTarget != "robot")
-        {
-            var stsBytes = await TryTransformVoiceElevenLabsStsAsync(audioBytes, fileName, normalizedTarget, ct);
-            if (stsBytes is { Length: > 256 })
-            {
-                var stsDur = await ProbeMediaDurationAsync(stsBytes, ".mp3", 5.0, ct);
-                var stsName = $"voice_el_{normalizedTarget}_{DateTime.UtcNow:HHmmss}.mp3";
-                var stsStored = await _storage.SaveAsync("ai/social-audio", stsName, stsBytes, "audio/mpeg", ct);
-                sw.Stop();
-                return new SocialAudioAssetResponse(
-                    StorageKey: stsStored.StorageKey,
-                    DownloadUrl: $"/api/v1/files/{stsStored.StorageKey}",
-                    FileName: stsName,
-                    ContentType: "audio/mpeg",
-                    DurationSeconds: Math.Round(stsDur, 2),
-                    SizeBytes: stsBytes.Length,
-                    ProviderUsed: $"ElevenLabs Speech-to-Speech ({normalizedTarget})",
-                    ElapsedMs: sw.ElapsedMilliseconds);
-            }
-        }
+        var voiceId = await ResolveValidatedElevenLabsVoiceIdAsync(targetVoice, ct);
+        var stsBytes = await TryTransformVoiceElevenLabsStsAsync(audioBytes, fileName, voiceId, ct);
+        if (stsBytes is not { Length: > 256 })
+            throw new InvalidOperationException("Não foi possível alterar o narrador deste áudio. Verifique o saldo ou a chave da ElevenLabs.");
 
-        var workDir = CreateTempWorkDir();
-        try
-        {
-            var inExt = Path.GetExtension(fileName);
-            if (string.IsNullOrWhiteSpace(inExt)) inExt = ".mp3";
-            var inPath = Path.Combine(workDir, $"in{inExt}");
-            var outPath = Path.Combine(workDir, "out.mp3");
-            await File.WriteAllBytesAsync(inPath, audioBytes, ct);
+        var stsDur = await ProbeMediaDurationAsync(stsBytes, ".mp3", 5.0, ct);
+        var stsName = $"narrator_sts_{DateTime.UtcNow:HHmmss}.mp3";
+        var stsStored = await _storage.SaveAsync("ai/social-audio", stsName, stsBytes, "audio/mpeg", ct);
 
-            // Perfis DSP de fallback (alinhados aos 10 perfis unificados de voz quando ElevenLabs STS não estiver ativo)
-            var filter = normalizedTarget switch
-            {
-                "female_natural" or "feminine" => "asetrate=44100*1.16,aresample=44100,atempo=0.862,equalizer=f=3200:t=q:w=1.2:g=3,acompressor=threshold=-18dB:ratio=3",
-                "female_warm" => "asetrate=44100*1.12,aresample=44100,atempo=0.893,equalizer=f=2400:t=q:w=1.2:g=2,lowpass=f=8500,acompressor=threshold=-18dB:ratio=2.5",
-                "female_energetic" => "asetrate=44100*1.20,aresample=44100,atempo=0.833,equalizer=f=4000:t=q:w=1.2:g=3.5,acompressor=threshold=-16dB:ratio=3",
-                "female_executive" => "asetrate=44100*1.10,aresample=44100,atempo=0.909,highpass=f=90,equalizer=f=3000:t=q:w=1.1:g=2.5,dynaudnorm",
-                "female_young" or "youth" => "asetrate=44100*1.22,aresample=44100,atempo=0.820,highpass=f=120,acompressor=threshold=-16dB:ratio=2.5",
-                "male_cinematic" or "cinematic" => "asetrate=44100*0.78,aresample=44100,atempo=1.282,equalizer=f=120:t=q:w=1.0:g=6,aecho=0.8:0.7:35:0.25,acompressor=threshold=-20dB:ratio=4",
-                "male_conversational" or "podcast" => "asetrate=44100*0.92,aresample=44100,atempo=1.087,highpass=f=85,equalizer=f=150:t=q:w=1.2:g=3,equalizer=f=4500:t=q:w=1.4:g=2.5,acompressor=threshold=-18dB:ratio=3.5,dynaudnorm",
-                "male_energetic" => "asetrate=44100*0.95,aresample=44100,atempo=1.053,equalizer=f=3600:t=q:w=1.2:g=3,acompressor=threshold=-16dB:ratio=3",
-                "male_storyteller" => "asetrate=44100*0.86,aresample=44100,atempo=1.163,equalizer=f=140:t=q:w=1.0:g=4,lowpass=f=9000,acompressor=threshold=-18dB:ratio=3",
-                "robot" => "asetrate=44100*0.92,aresample=44100,atempo=1.087,flanger=delay=4:depth=3:regen=40:speed=2,aecho=0.8:0.88:20:0.4",
-                _ => "asetrate=44100*0.84,aresample=44100,atempo=1.19,equalizer=f=160:t=q:w=1.0:g=4,equalizer=f=3800:t=q:w=1.2:g=2.5,acompressor=threshold=-18dB:ratio=3.5"
-            };
-
-            var ok = await RunFfmpegAsync($"-y -i \"{inPath}\" -af \"{filter}\" -ar 44100 -ac 2 -b:a 160k \"{outPath}\"", ct);
-            if (!ok || !File.Exists(outPath))
-                throw new InvalidOperationException("Não foi possível transformar o áudio.");
-
-            var outBytes = await File.ReadAllBytesAsync(outPath, ct);
-            var duration = await ProbeMediaDurationAsync(outBytes, ".mp3", 5.0, ct);
-            var outName = $"voice_{targetVoice}_{DateTime.UtcNow:HHmmss}.mp3";
-            var stored = await _storage.SaveAsync("ai/social-audio", outName, outBytes, "audio/mpeg", ct);
-
-            sw.Stop();
-            return new SocialAudioAssetResponse(
-                StorageKey: stored.StorageKey,
-                DownloadUrl: $"/api/v1/files/{stored.StorageKey}",
-                FileName: outName,
-                ContentType: "audio/mpeg",
-                DurationSeconds: Math.Round(duration, 2),
-                SizeBytes: outBytes.Length,
-                ProviderUsed: $"Transformador Vocal ({targetVoice})",
-                ElapsedMs: sw.ElapsedMilliseconds);
-        }
-        finally
-        {
-            TryDeleteDir(workDir);
-        }
+        sw.Stop();
+        return new SocialAudioAssetResponse(
+            StorageKey: stsStored.StorageKey,
+            DownloadUrl: $"/api/v1/files/{stsStored.StorageKey}",
+            FileName: stsName,
+            ContentType: "audio/mpeg",
+            DurationSeconds: Math.Round(stsDur, 2),
+            SizeBytes: stsBytes.Length,
+            ProviderUsed: "ElevenLabs Speech-to-Speech",
+            ElapsedMs: sw.ElapsedMilliseconds);
     }
 
     public async Task<SocialAudioAssetResponse> GenerateFreeMusicTrackAsync(string trackId, int durationSeconds, CancellationToken ct = default)
@@ -642,30 +559,81 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         }
     }
 
-    public static string ResolveOfficialElevenLabsVoiceId(string voiceProfile) =>
-        (voiceProfile ?? "female_natural").Trim().ToLowerInvariant() switch
-        {
-            // 10 vozes oficiais ElevenLabs (disponíveis em todas as contas)
-            "female_warm" => "EXAVITQu4vr4xnSDxMaL",          // Sarah (Warm & Soft)
-            "female_energetic" => "cgSgspJ2msm6clMCkdW9",     // Jessica (Energetic Reels)
-            "female_executive" => "XB0fDUnXU5powFXDhCwa",     // Charlotte (Commercial)
-            "female_young" or "youth" => "pFZP5JQG7iQjIQuC4Bku", // Lily (Young Creator)
-            "feminine" => "21m00Tcm4TlvDq8ikWAM",             // Rachel (Natural Female)
-            "male_announcer" or "pt_male" or "announcer" or "masculine" => "nPczCjzI2devNBz1zQrb", // Brian (Pro Announcer)
-            "male_cinematic" or "cinematic" => "pNInz6obpgDQGcFmaJgB", // Adam (Cinematic Trailer)
-            "male_conversational" or "podcast" => "iP95p4xoKVk53GoZ742B", // Chris (Podcast)
-            "male_energetic" => "TX3LPaxmHKxFdv7VOQHJ",       // Liam (Dynamic Youth)
-            "male_storyteller" => "JBFqnCBsd6RMkjVDRZzb",     // George (Documentary)
-            _ => "21m00Tcm4TlvDq8ikWAM"                       // Rachel (Default Natural)
-        };
-
-    private async Task<(byte[] Bytes, string ContentType)?> TryGenerateDirectElevenLabsTtsAsync(
-        string text, string voiceProfile, double speed, CancellationToken ct)
+    private async Task<IReadOnlyList<SocialNarratorVoiceInfo>> FetchOfficialElevenLabsVoicesAsync(CancellationToken ct)
     {
         try
         {
-            var voiceId = ResolveOfficialElevenLabsVoiceId(voiceProfile);
-            var endpoint = $"https://api.elevenlabs.io/v1/text-to-speech/{voiceId}?output_format=mp3_44100_128";
+            using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.elevenlabs.io/v1/voices");
+            if (_config.ElevenLabsConfigured)
+                req.Headers.TryAddWithoutValidation("xi-api-key", _config.ElevenLabsApiKey);
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(20));
+            using var res = await _http.SendAsync(req, cts.Token);
+            if (!res.IsSuccessStatusCode) return Array.Empty<SocialNarratorVoiceInfo>();
+
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(cts.Token));
+            if (!doc.RootElement.TryGetProperty("voices", out var voicesEl) || voicesEl.ValueKind != JsonValueKind.Array)
+                return Array.Empty<SocialNarratorVoiceInfo>();
+
+            var result = new List<SocialNarratorVoiceInfo>();
+            foreach (var v in voicesEl.EnumerateArray())
+            {
+                var voiceId = v.TryGetProperty("voice_id", out var idEl) ? idEl.GetString() : null;
+                var name = v.TryGetProperty("name", out var nameEl) ? nameEl.GetString() : null;
+                if (string.IsNullOrWhiteSpace(voiceId) || string.IsNullOrWhiteSpace(name)) continue;
+
+                var previewUrl = v.TryGetProperty("preview_url", out var prevEl) ? prevEl.GetString() ?? string.Empty : string.Empty;
+                var description = v.TryGetProperty("description", out var descEl) ? descEl.GetString() ?? string.Empty : string.Empty;
+                var gender = string.Empty;
+                var useCase = string.Empty;
+                var accent = string.Empty;
+
+                if (v.TryGetProperty("labels", out var labelsEl) && labelsEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (labelsEl.TryGetProperty("gender", out var gEl)) gender = gEl.GetString() ?? string.Empty;
+                    if (labelsEl.TryGetProperty("use_case", out var uEl)) useCase = uEl.GetString() ?? string.Empty;
+                    if (labelsEl.TryGetProperty("accent", out var aEl)) accent = aEl.GetString() ?? string.Empty;
+                    if (string.IsNullOrWhiteSpace(description) && labelsEl.TryGetProperty("description", out var ldEl))
+                        description = ldEl.GetString() ?? string.Empty;
+                }
+
+                result.Add(new SocialNarratorVoiceInfo(
+                    VoiceId: voiceId.Trim(),
+                    Name: name.Trim(),
+                    Gender: gender.Trim().ToLowerInvariant(),
+                    UseCase: useCase.Trim(),
+                    Accent: accent.Trim(),
+                    Description: description.Trim(),
+                    PreviewUrl: previewUrl.Trim()));
+            }
+            return result;
+        }
+        catch
+        {
+            return Array.Empty<SocialNarratorVoiceInfo>();
+        }
+    }
+
+    private async Task<string> ResolveValidatedElevenLabsVoiceIdAsync(string? requestedVoiceId, CancellationToken ct)
+    {
+        var candidate = (requestedVoiceId ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(candidate))
+            return candidate;
+
+        var catalog = await GetNarratorVoicesAsync(ct);
+        if (catalog.Voices.Count > 0)
+            return catalog.Voices[0].VoiceId;
+
+        throw new ArgumentException("Selecione um narrador da lista oficial.");
+    }
+
+    private async Task<(byte[] Bytes, string ContentType)?> TryGenerateDirectElevenLabsTtsAsync(
+        string text, string voiceId, double speed, CancellationToken ct)
+    {
+        try
+        {
+            var endpoint = $"https://api.elevenlabs.io/v1/text-to-speech/{Uri.EscapeDataString(voiceId)}?output_format=mp3_44100_128";
             using var req = new HttpRequestMessage(HttpMethod.Post, endpoint);
             req.Headers.TryAddWithoutValidation("xi-api-key", _config.ElevenLabsApiKey);
             req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("audio/mpeg"));
@@ -701,12 +669,11 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
     }
 
     private async Task<byte[]?> TryTransformVoiceElevenLabsStsAsync(
-        byte[] audioBytes, string fileName, string targetVoice, CancellationToken ct)
+        byte[] audioBytes, string fileName, string voiceId, CancellationToken ct)
     {
         try
         {
-            var voiceId = ResolveOfficialElevenLabsVoiceId(targetVoice);
-            var endpoint = $"https://api.elevenlabs.io/v1/speech-to-speech/{voiceId}?output_format=mp3_44100_128";
+            var endpoint = $"https://api.elevenlabs.io/v1/speech-to-speech/{Uri.EscapeDataString(voiceId)}?output_format=mp3_44100_128";
             using var form = new MultipartFormDataContent();
             var audioContent = new ByteArrayContent(audioBytes);
             audioContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
@@ -726,131 +693,6 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
 
             var bytes = await res.Content.ReadAsByteArrayAsync(cts.Token);
             return bytes.Length > 256 ? bytes : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private async Task<(byte[] Bytes, string ContentType)?> TryGenerateFalElevenLabsTtsAsync(
-        string text, string voiceProfile, double speed, CancellationToken ct)
-    {
-        try
-        {
-            // ElevenLabs Multilingual v2 via fal.ai — 10 vozes de estúdio em PT-BR, EN-US e ES-419
-            var voice = (voiceProfile ?? "female_natural").Trim().ToLowerInvariant() switch
-            {
-                "female_warm" => "Sarah",
-                "female_energetic" => "Jessica",
-                "female_executive" => "Charlotte",
-                "female_young" => "Lily",
-                "male_announcer" or "pt_male" => "Brian",
-                "male_cinematic" => "Adam",
-                "male_conversational" => "Chris",
-                "male_energetic" => "Liam",
-                "male_storyteller" => "George",
-                _ => "Rachel"
-            };
-            using var req = new HttpRequestMessage(HttpMethod.Post, "https://fal.run/fal-ai/elevenlabs/tts/multilingual-v2");
-            req.Headers.TryAddWithoutValidation("Authorization", $"Key {_config.FalAiApiKey}");
-            req.Content = new StringContent(
-                JsonSerializer.Serialize(new
-                {
-                    text,
-                    voice,
-                    stability = 0.5,
-                    similarity_boost = 0.78,
-                    speed = Math.Clamp(speed, 0.7, 1.2)
-                }),
-                Encoding.UTF8,
-                "application/json");
-
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(50));
-            using var res = await _http.SendAsync(req, cts.Token);
-            if (!res.IsSuccessStatusCode) return null;
-
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(cts.Token));
-            string? audioUrl = null;
-            if (doc.RootElement.TryGetProperty("audio", out var audioEl) && audioEl.TryGetProperty("url", out var urlEl))
-                audioUrl = urlEl.GetString();
-            if (string.IsNullOrWhiteSpace(audioUrl)) return null;
-
-            using var dl = await _http.GetAsync(audioUrl, cts.Token);
-            if (!dl.IsSuccessStatusCode) return null;
-            var bytes = await dl.Content.ReadAsByteArrayAsync(cts.Token);
-            var ctHeader = dl.Content.Headers.ContentType?.MediaType ?? "audio/mpeg";
-            return bytes.Length > 256 ? (bytes, ctHeader) : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private async Task<(byte[] Bytes, string ContentType)?> TryGenerateFalKokoroTtsAsync(
-        string text, string voiceProfile, string locale, double speed, CancellationToken ct)
-    {
-        try
-        {
-            var loc = (locale ?? "pt-BR").ToLowerInvariant();
-            var (endpoint, voice) = loc.StartsWith("en")
-                ? ("https://fal.run/fal-ai/kokoro/american-english", voiceProfile.Contains("male") ? "am_michael" : "af_heart")
-                : loc.StartsWith("es")
-                    ? ("https://fal.run/fal-ai/kokoro/spanish", voiceProfile.Contains("male") ? "em_alex" : "ef_dora")
-                    : ("https://fal.run/fal-ai/kokoro/brazilian-portuguese", voiceProfile.Contains("male") ? "pm_alex" : "pf_dora");
-
-            using var req = new HttpRequestMessage(HttpMethod.Post, endpoint);
-            req.Headers.TryAddWithoutValidation("Authorization", $"Key {_config.FalAiApiKey}");
-            req.Content = new StringContent(
-                JsonSerializer.Serialize(new { prompt = text, voice, speed }),
-                Encoding.UTF8,
-                "application/json");
-
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(45));
-            using var res = await _http.SendAsync(req, cts.Token);
-            if (!res.IsSuccessStatusCode) return null;
-
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(cts.Token));
-            string? audioUrl = null;
-            if (doc.RootElement.TryGetProperty("audio", out var audioEl) && audioEl.TryGetProperty("url", out var urlEl))
-                audioUrl = urlEl.GetString();
-            if (string.IsNullOrWhiteSpace(audioUrl)) return null;
-
-            using var dl = await _http.GetAsync(audioUrl, cts.Token);
-            if (!dl.IsSuccessStatusCode) return null;
-            var bytes = await dl.Content.ReadAsByteArrayAsync(cts.Token);
-            var ctHeader = dl.Content.Headers.ContentType?.MediaType ?? "audio/wav";
-            return (bytes, ctHeader);
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private async Task<(byte[] Bytes, string ContentType)?> TryGenerateCloudflareTtsAsync(string text, string locale, CancellationToken ct)
-    {
-        try
-        {
-            var lang = locale.StartsWith("es", StringComparison.OrdinalIgnoreCase) ? "es" : "en";
-            if (locale.StartsWith("pt", StringComparison.OrdinalIgnoreCase)) return null; // MeloTTS não cobre PT-BR nativamente
-            var endpoint = $"https://api.cloudflare.com/client/v4/accounts/{_config.CloudflareAiAccountId}/ai/run/@cf/myshell-ai/melotts";
-            using var req = new HttpRequestMessage(HttpMethod.Post, endpoint);
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _config.CloudflareAiApiToken);
-            req.Content = new StringContent(JsonSerializer.Serialize(new { prompt = text, lang }), Encoding.UTF8, "application/json");
-            using var res = await _http.SendAsync(req, ct);
-            if (!res.IsSuccessStatusCode) return null;
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(ct));
-            if (doc.RootElement.TryGetProperty("result", out var resEl) && resEl.TryGetProperty("audio", out var b64El))
-            {
-                var b64 = b64El.GetString();
-                if (!string.IsNullOrWhiteSpace(b64))
-                    return (Convert.FromBase64String(b64), "audio/mpeg");
-            }
-            return null;
         }
         catch
         {
@@ -917,180 +759,6 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         catch
         {
             return null;
-        }
-    }
-
-    private async Task<(byte[] Bytes, string ContentType)?> TryGenerateOpenAiTtsAsync(
-        string text, string voiceProfile, double speed, CancellationToken ct)
-    {
-        try
-        {
-            var voice = (voiceProfile ?? "female_natural").Trim().ToLowerInvariant() switch
-            {
-                "female_warm" => "shimmer",
-                "female_energetic" or "female_young" => "coral",
-                "female_executive" => "alloy",
-                "male_announcer" or "male_cinematic" or "pt_male" => "onyx",
-                "male_conversational" or "male_energetic" => "echo",
-                "male_storyteller" => "fable",
-                _ => "nova"
-            };
-            using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/audio/speech");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _config.OpenAiApiKey);
-            req.Content = new StringContent(
-                JsonSerializer.Serialize(new { model = "tts-1", input = text, voice, speed = Math.Clamp(speed, 0.5, 2.0), response_format = "mp3" }),
-                Encoding.UTF8,
-                "application/json");
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(45));
-            using var res = await _http.SendAsync(req, cts.Token);
-            if (!res.IsSuccessStatusCode) return null;
-            var bytes = await res.Content.ReadAsByteArrayAsync(cts.Token);
-            return bytes.Length > 256 ? (bytes, "audio/mpeg") : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private async Task<byte[]?> TryGenerateEdgeNeuralTtsAsync(
-        string text, string voiceProfile, string locale, double speed, CancellationToken ct)
-    {
-        var workDir = CreateTempWorkDir();
-        try
-        {
-            var loc = (locale ?? "pt-BR").ToLowerInvariant();
-            var profile = (voiceProfile ?? "female_natural").Trim().ToLowerInvariant();
-            var voice = loc.StartsWith("en")
-                ? profile switch
-                {
-                    "female_warm" => "en-US-AriaNeural",
-                    "female_energetic" => "en-US-MichelleNeural",
-                    "female_executive" => "en-US-EmmaMultilingualNeural",
-                    "female_young" => "en-US-AnaNeural",
-                    "male_announcer" or "pt_male" => "en-US-GuyNeural",
-                    "male_cinematic" => "en-US-AndrewMultilingualNeural",
-                    "male_conversational" => "en-US-ChristopherNeural",
-                    "male_energetic" => "en-US-BrianMultilingualNeural",
-                    "male_storyteller" => "en-US-SteffanNeural",
-                    _ => "en-US-JennyNeural"
-                }
-                : loc.StartsWith("es")
-                    ? profile switch
-                    {
-                        "female_warm" => "es-ES-ElviraNeural",
-                        "female_energetic" => "es-CO-SalomeNeural",
-                        "female_executive" => "es-AR-ElenaNeural",
-                        "female_young" => "es-MX-LarissaNeural",
-                        "male_announcer" or "pt_male" => "es-MX-JorgeNeural",
-                        "male_cinematic" => "es-ES-AlvaroNeural",
-                        "male_conversational" => "es-CO-GonzaloNeural",
-                        "male_energetic" => "es-AR-TomasNeural",
-                        "male_storyteller" => "es-MX-LibertoNeural",
-                        _ => "es-MX-DaliaNeural"
-                    }
-                    : profile switch
-                    {
-                        "female_warm" => "pt-BR-ThalitaMultilingualNeural",
-                        "female_energetic" => "pt-BR-ManuelaNeural",
-                        "female_executive" => "pt-BR-GiovannaNeural",
-                        "female_young" => "pt-BR-LeticiaNeural",
-                        "male_announcer" or "pt_male" => "pt-BR-AntonioNeural",
-                        "male_cinematic" => "pt-BR-FabioNeural",
-                        "male_conversational" => "pt-BR-DonatoNeural",
-                        "male_energetic" => "pt-BR-JulioNeural",
-                        "male_storyteller" => "pt-BR-ValerioNeural",
-                        _ => "pt-BR-FranciscaNeural"
-                    };
-
-            var ratePct = (int)Math.Round((Math.Clamp(speed, 0.7, 1.5) - 1.0) * 100);
-            var rateArg = ratePct >= 0 ? $"+{ratePct}%" : $"{ratePct}%";
-
-            var textPath = Path.Combine(workDir, "tts.txt");
-            var rawMp3 = Path.Combine(workDir, "edge_raw.mp3");
-            var normMp3 = Path.Combine(workDir, "edge_norm.mp3");
-            await File.WriteAllTextAsync(textPath, text, Encoding.UTF8, ct);
-
-            using var proc = Process.Start(new ProcessStartInfo
-            {
-                FileName = "edge-tts",
-                ArgumentList = { "--voice", voice, $"--rate={rateArg}", "--file", textPath, "--write-media", rawMp3 },
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
-            if (proc is null) return null;
-
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(35));
-            var errTask = proc.StandardError.ReadToEndAsync(cts.Token);
-            await proc.WaitForExitAsync(cts.Token);
-            _ = await errTask;
-
-            if (proc.ExitCode != 0 || !File.Exists(rawMp3) || new FileInfo(rawMp3).Length < 256)
-                return null;
-
-            // Normaliza volume para ficar alto, limpo e nítido em celulares e redes sociais
-            var normOk = await RunFfmpegAsync($"-y -i \"{rawMp3}\" -af \"loudnorm=I=-14:TP=-1.5:LRA=11\" -ar 44100 -ac 2 -b:a 160k \"{normMp3}\"", ct);
-            return normOk && File.Exists(normMp3)
-                ? await File.ReadAllBytesAsync(normMp3, ct)
-                : await File.ReadAllBytesAsync(rawMp3, ct);
-        }
-        catch
-        {
-            return null;
-        }
-        finally
-        {
-            TryDeleteDir(workDir);
-        }
-    }
-
-    private async Task<byte[]> SynthesizeOfflineEspeakMp3Async(
-        string text, string voiceProfile, string locale, double speed, CancellationToken ct)
-    {
-        var workDir = CreateTempWorkDir();
-        try
-        {
-            var loc = (locale ?? "pt-BR").ToLowerInvariant();
-            var isMale = voiceProfile.Contains("male", StringComparison.OrdinalIgnoreCase);
-            var lang = loc.StartsWith("en") ? "en-us" : loc.StartsWith("es") ? "es-419" : "pt-br";
-            var voice = isMale ? $"{lang}+m3" : $"{lang}+f3";
-            var wpm = (int)Math.Round(155 * Math.Clamp(speed, 0.7, 1.5));
-
-            var textPath = Path.Combine(workDir, "espeak.txt");
-            var wavPath = Path.Combine(workDir, "espeak.wav");
-            var mp3Path = Path.Combine(workDir, "espeak.mp3");
-            await File.WriteAllTextAsync(textPath, text, Encoding.UTF8, ct);
-
-            using var proc = Process.Start(new ProcessStartInfo
-            {
-                FileName = "espeak-ng",
-                ArgumentList = { "-v", voice, "-s", wpm.ToString(CultureInfo.InvariantCulture), "-a", "200", "-f", textPath, "-w", wavPath },
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
-            if (proc is not null)
-            {
-                await proc.WaitForExitAsync(ct);
-            }
-
-            if (File.Exists(wavPath) && new FileInfo(wavPath).Length > 256)
-            {
-                var ok = await RunFfmpegAsync($"-y -i \"{wavPath}\" -af \"loudnorm=I=-14:TP=-1.5:LRA=11\" -ar 44100 -ac 2 -b:a 160k \"{mp3Path}\"", ct);
-                if (ok && File.Exists(mp3Path))
-                    return await File.ReadAllBytesAsync(mp3Path, ct);
-            }
-
-            throw new InvalidOperationException("Não foi possível sintetizar a narração neste momento.");
-        }
-        finally
-        {
-            TryDeleteDir(workDir);
         }
     }
 

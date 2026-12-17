@@ -567,7 +567,13 @@ aiGroup.MapPost("/stock-gallery/import", async (
     }
 }).RequireAuthorization("media.write").DisableAntiforgery();
 
-// 10. Social Mídia Studio — Áudio IA (TTS), Troca de Voz, Músicas Free, Vídeo Curto IA e Mixagem Final MP4
+// 10. Social Mídia Studio — Áudio IA (ElevenLabs), Troca de Narrador, Músicas Free, Vídeo Curto IA e Mixagem Final MP4
+aiGroup.MapGet("/social/voices", async (ISocialMediaStudioService social, CancellationToken ct) =>
+{
+    var catalog = await social.GetNarratorVoicesAsync(ct);
+    return Results.Ok(catalog);
+});
+
 aiGroup.MapGet("/social/free-music", (ISocialMediaStudioService social) =>
 {
     return Results.Ok(new { tracks = social.GetFreeMusicCatalog() });
