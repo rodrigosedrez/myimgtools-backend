@@ -42,6 +42,7 @@ builder.Services.AddSingleton<IStockGalleryHealthMonitor>(sp => sp.GetRequiredSe
 builder.Services.AddHostedService(sp => sp.GetRequiredService<StockGalleryHealthMonitor>());
 builder.Services.AddHttpClient<IFlyerLayerPlannerService, FlyerLayerPlannerService>();
 builder.Services.AddHttpClient<IStockMediaGalleryService, StockMediaGalleryService>();
+builder.Services.AddHttpClient<ISocialMediaStudioService, SocialMediaStudioService>();
 builder.Services.AddHttpClient<IMainApiMetadataSync, MainApiMetadataSync>();
 
 builder.Services.AddCors(options =>
@@ -564,6 +565,139 @@ aiGroup.MapPost("/stock-gallery/import", async (
     {
         return Results.BadRequest(new { message = ex.Message });
     }
+}).RequireAuthorization("media.write").DisableAntiforgery();
+
+// 10. Social Mídia Studio — Áudio IA (TTS), Troca de Voz, Músicas Free, Vídeo Curto IA e Mixagem Final MP4
+aiGroup.MapGet("/social/free-music", (ISocialMediaStudioService social) =>
+{
+    return Results.Ok(new { tracks = social.GetFreeMusicCatalog() });
+}).RequireAuthorization("media.read");
+
+aiGroup.MapPost("/social/free-music/{trackId}", async (
+    string trackId,
+    int? durationSeconds,
+    ISocialMediaStudioService social,
+    CancellationToken ct) =>
+{
+    var res = await social.GenerateFreeMusicTrackAsync(trackId, durationSeconds ?? 15, ct);
+    return Results.Ok(res);
+}).RequireAuthorization("media.write").DisableAntiforgery();
+
+aiGroup.MapPost("/social/tts", async (
+    SocialTtsRequest request,
+    ISocialMediaStudioService social,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Text))
+        return Results.BadRequest(new { message = "Informe o texto para gerar o áudio." });
+
+    var res = await social.GenerateTtsAsync(request, ct);
+    return Results.Ok(res);
+}).RequireAuthorization("media.write").DisableAntiforgery();
+
+aiGroup.MapPost("/social/voice-change", async (
+    HttpRequest req,
+    ISocialMediaStudioService social,
+    CancellationToken ct) =>
+{
+    if (!req.HasFormContentType)
+        return Results.BadRequest(new { message = "Envie o arquivo de áudio." });
+
+    var form = await req.ReadFormAsync(ct);
+    var file = form.Files.GetFile("file");
+    if (file is null || file.Length == 0)
+        return Results.BadRequest(new { message = "Envie um arquivo de áudio válido." });
+
+    var targetVoice = string.IsNullOrWhiteSpace(form["targetVoice"]) ? "announcer" : form["targetVoice"].ToString().Trim();
+    using var ms = new MemoryStream();
+    await file.CopyToAsync(ms, ct);
+    var res = await social.TransformVoiceAsync(ms.ToArray(), file.FileName, targetVoice, ct);
+    return Results.Ok(res);
+}).RequireAuthorization("media.write").DisableAntiforgery();
+
+aiGroup.MapPost("/social/generate-video", async (
+    SocialGenerateVideoRequest request,
+    System.Security.Claims.ClaimsPrincipal user,
+    ISocialMediaStudioService social,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Prompt))
+        return Results.BadRequest(new { message = "Descreva o vídeo desejado." });
+
+    var planClaim = user.FindFirst("plan_tier")?.Value ?? user.FindFirst("plan")?.Value ?? "Free";
+    var isPaidOrAdmin = string.Equals(planClaim, "Paid", StringComparison.OrdinalIgnoreCase)
+        || user.IsInRole("Admin")
+        || string.Equals(user.FindFirst("is_admin")?.Value, "true", StringComparison.OrdinalIgnoreCase);
+
+    var effective = isPaidOrAdmin ? request : request with { QualityTier = "draft" };
+    var res = await social.GenerateShortVideoAsync(effective, ct);
+    return Results.Ok(res);
+}).RequireAuthorization("media.write").DisableAntiforgery();
+
+aiGroup.MapPost("/social/compose", async (
+    HttpRequest req,
+    ISocialMediaStudioService social,
+    CancellationToken ct) =>
+{
+    if (!req.HasFormContentType)
+        return Results.BadRequest(new { message = "Envie os dados do projeto." });
+
+    var form = await req.ReadFormAsync(ct);
+    byte[]? canvasBytes = null;
+    var canvasFile = form.Files.GetFile("canvasImage");
+    if (canvasFile is { Length: > 0 })
+    {
+        using var cms = new MemoryStream();
+        await canvasFile.CopyToAsync(cms, ct);
+        canvasBytes = cms.ToArray();
+    }
+
+    byte[]? videoBytes = null;
+    string? videoName = null;
+    var videoFile = form.Files.GetFile("videoFile");
+    if (videoFile is { Length: > 0 })
+    {
+        using var vms = new MemoryStream();
+        await videoFile.CopyToAsync(vms, ct);
+        videoBytes = vms.ToArray();
+        videoName = videoFile.FileName;
+    }
+
+    SocialVideoTrackSpec? videoSpec = null;
+    var videoMetaJson = form["videoSpec"].ToString();
+    if (!string.IsNullOrWhiteSpace(videoMetaJson))
+    {
+        videoSpec = System.Text.Json.JsonSerializer.Deserialize<SocialVideoTrackSpec>(
+            videoMetaJson,
+            new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+    }
+
+    var audioSpecsJson = form["audioSpecs"].ToString();
+    var audioSpecs = !string.IsNullOrWhiteSpace(audioSpecsJson)
+        ? System.Text.Json.JsonSerializer.Deserialize<List<SocialAudioTrackSpec>>(
+            audioSpecsJson,
+            new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? []
+        : [];
+
+    var audioFiles = form.Files.GetFiles("audioFiles");
+    var audioTracks = new List<(byte[] Bytes, string FileName, SocialAudioTrackSpec Spec)>();
+    for (var i = 0; i < audioFiles.Count; i++)
+    {
+        var af = audioFiles[i];
+        if (af.Length == 0) continue;
+        using var ams = new MemoryStream();
+        await af.CopyToAsync(ams, ct);
+        var spec = i < audioSpecs.Count ? audioSpecs[i] : new SocialAudioTrackSpec();
+        audioTracks.Add((ams.ToArray(), af.FileName, spec));
+    }
+
+    var width = int.TryParse(form["width"], out var w) ? w : 1080;
+    var height = int.TryParse(form["height"], out var h) ? h : 1350;
+    var totalDur = double.TryParse(form["totalDurationSeconds"], NumberStyles.Float, CultureInfo.InvariantCulture, out var d) ? d : 10.0;
+
+    var composed = await social.ComposePostVideoAsync(
+        canvasBytes, videoBytes, videoName, videoSpec, audioTracks, width, height, totalDur, ct);
+    return Results.Ok(composed);
 }).RequireAuthorization("media.write").DisableAntiforgery();
 
 app.Run();
