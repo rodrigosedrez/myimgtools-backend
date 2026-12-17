@@ -588,6 +588,37 @@ aiGroup.MapGet("/social/free-music", (ISocialMediaStudioService social) =>
     return Results.Ok(new { tracks = social.GetFreeMusicCatalog() });
 }).RequireAuthorization("media.read");
 
+aiGroup.MapGet("/social/free-music/search", async (
+    string? provider,
+    string? query,
+    string? category,
+    ISocialMediaStudioService social,
+    CancellationToken ct) =>
+{
+    var res = await social.SearchFreeMusicAsync(provider, query, category, ct);
+    return Results.Ok(res);
+}).RequireAuthorization("media.read");
+
+aiGroup.MapPost("/social/free-music/import", async (
+    ImportExternalMusicRequest request,
+    ISocialMediaStudioService social,
+    CancellationToken ct) =>
+{
+    try
+    {
+        var res = await social.ImportExternalFreeMusicAsync(request, ct);
+        return Results.Ok(res);
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { message = ex.Message });
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { message = ex.Message });
+    }
+}).RequireAuthorization("media.write").DisableAntiforgery();
+
 aiGroup.MapPost("/social/free-music/{trackId}", async (
     string trackId,
     int? durationSeconds,

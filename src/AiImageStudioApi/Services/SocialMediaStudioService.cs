@@ -83,11 +83,36 @@ public sealed record SocialVideoTrackSpec(
     bool Muted = false,
     bool Loop = true);
 
+public sealed record ExternalFreeMusicTrack(
+    string Id,
+    string Title,
+    string Artist,
+    string Provider,
+    string License,
+    double DurationSeconds,
+    string PreviewUrl,
+    string DownloadUrl,
+    string Mood);
+
+public sealed record FreeMusicSearchResponse(
+    bool FreesoundConfigured,
+    bool JamendoConfigured,
+    string ProviderUsed,
+    IReadOnlyList<ExternalFreeMusicTrack> Tracks);
+
+public sealed record ImportExternalMusicRequest(
+    string Title,
+    string AudioUrl,
+    string? Provider = null,
+    int MaxDurationSeconds = 60);
+
 public interface ISocialMediaStudioService
 {
     Task<SocialNarratorCatalogResponse> GetNarratorVoicesAsync(CancellationToken ct = default);
     Task<byte[]?> GetLocalizedSampleDemoMp3Async(string locale, CancellationToken ct = default);
     IReadOnlyList<FreeMusicTrackInfo> GetFreeMusicCatalog();
+    Task<FreeMusicSearchResponse> SearchFreeMusicAsync(string? provider, string? query, string? category, CancellationToken ct = default);
+    Task<SocialAudioAssetResponse> ImportExternalFreeMusicAsync(ImportExternalMusicRequest request, CancellationToken ct = default);
     Task<SocialAudioAssetResponse> GenerateTtsAsync(SocialTtsRequest request, CancellationToken ct = default);
     Task<SocialAudioAssetResponse> TransformVoiceAsync(byte[] audioBytes, string fileName, string targetVoice, CancellationToken ct = default);
     Task<SocialAudioAssetResponse> GenerateFreeMusicTrackAsync(string trackId, int durationSeconds, CancellationToken ct = default);
@@ -323,6 +348,225 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         {
             TryDeleteDir(workDir);
         }
+    }
+
+    public async Task<FreeMusicSearchResponse> SearchFreeMusicAsync(
+        string? provider,
+        string? query,
+        string? category,
+        CancellationToken ct = default)
+    {
+        var prov = (provider ?? "auto").Trim().ToLowerInvariant();
+        var q = (query ?? string.Empty).Trim();
+        var cat = (category ?? string.Empty).Trim();
+        var effectiveQuery = !string.IsNullOrWhiteSpace(q)
+            ? q
+            : !string.IsNullOrWhiteSpace(cat)
+                ? cat
+                : "background music loop";
+
+        var results = new List<ExternalFreeMusicTrack>();
+        var usedProviders = new List<string>();
+
+        var wantFreesound = prov is "freesound" or "auto" or "all";
+        var wantJamendo = prov is "jamendo" or "auto" or "all";
+
+        if (wantFreesound && _config.FreesoundConfigured)
+        {
+            var fs = await QueryFreesoundCc0Async(effectiveQuery, ct);
+            if (fs.Count > 0)
+            {
+                results.AddRange(fs);
+                usedProviders.Add("Freesound (CC0)");
+            }
+        }
+
+        if (wantJamendo && _config.JamendoConfigured)
+        {
+            var jm = await QueryJamendoAsync(effectiveQuery, ct);
+            if (jm.Count > 0)
+            {
+                results.AddRange(jm);
+                usedProviders.Add("Jamendo");
+            }
+        }
+
+        return new FreeMusicSearchResponse(
+            FreesoundConfigured: _config.FreesoundConfigured,
+            JamendoConfigured: _config.JamendoConfigured,
+            ProviderUsed: usedProviders.Count > 0 ? string.Join(" + ", usedProviders) : "local",
+            Tracks: results);
+    }
+
+    private async Task<List<ExternalFreeMusicTrack>> QueryFreesoundCc0Async(string query, CancellationToken ct)
+    {
+        var list = new List<ExternalFreeMusicTrack>();
+        try
+        {
+            // Filtro estrito CC0 (Domínio Público — 100% liberado para uso comercial sem atribuição)
+            var filter = Uri.EscapeDataString("license:\"Creative Commons 0\" duration:[6 TO 300]");
+            var encodedQ = Uri.EscapeDataString(query);
+            var url = $"https://freesound.org/apiv2/search/text/?query={encodedQ}&filter={filter}&fields=id,name,username,duration,license,previews&page_size=15&token={Uri.EscapeDataString(_config.FreesoundApiKey)}";
+
+            using var resp = await _http.GetAsync(url, ct);
+            if (!resp.IsSuccessStatusCode) return list;
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            if (!doc.RootElement.TryGetProperty("results", out var arr) || arr.ValueKind != JsonValueKind.Array)
+                return list;
+
+            foreach (var item in arr.EnumerateArray())
+            {
+                var id = item.TryGetProperty("id", out var idEl) ? idEl.ToString() : Guid.NewGuid().ToString("N")[..8];
+                var name = item.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "Track CC0" : "Track CC0";
+                var artist = item.TryGetProperty("username", out var uEl) ? uEl.GetString() ?? "Freesound" : "Freesound";
+                var dur = item.TryGetProperty("duration", out var dEl) && dEl.TryGetDouble(out var dv) ? Math.Round(dv, 1) : 15;
+
+                string? preview = null;
+                if (item.TryGetProperty("previews", out var prevEl) && prevEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (prevEl.TryGetProperty("preview-hq-mp3", out var hq)) preview = hq.GetString();
+                    if (string.IsNullOrWhiteSpace(preview) && prevEl.TryGetProperty("preview-lq-mp3", out var lq)) preview = lq.GetString();
+                }
+
+                if (string.IsNullOrWhiteSpace(preview)) continue;
+
+                list.Add(new ExternalFreeMusicTrack(
+                    Id: $"fs_{id}",
+                    Title: CleanMusicTitle(name),
+                    Artist: artist,
+                    Provider: "freesound",
+                    License: "CC0 (Domínio Público)",
+                    DurationSeconds: dur,
+                    PreviewUrl: preview,
+                    DownloadUrl: preview,
+                    Mood: "CC0"));
+            }
+        }
+        catch
+        {
+            // Mantém resiliência se a API externa oscilar
+        }
+        return list;
+    }
+
+    private async Task<List<ExternalFreeMusicTrack>> QueryJamendoAsync(string query, CancellationToken ct)
+    {
+        var list = new List<ExternalFreeMusicTrack>();
+        try
+        {
+            var encodedQ = Uri.EscapeDataString(query);
+            var url = $"https://api.jamendo.com/v3.0/tracks/?client_id={Uri.EscapeDataString(_config.JamendoClientId)}&format=json&limit=15&audioformat=mp32&audiodownload_allowed=true&fuzzytags={encodedQ}&order=popularity_total";
+
+            using var resp = await _http.GetAsync(url, ct);
+            if (!resp.IsSuccessStatusCode) return list;
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            if (!doc.RootElement.TryGetProperty("results", out var arr) || arr.ValueKind != JsonValueKind.Array)
+                return list;
+
+            foreach (var item in arr.EnumerateArray())
+            {
+                var id = item.TryGetProperty("id", out var idEl) ? idEl.ToString() : Guid.NewGuid().ToString("N")[..8];
+                var name = item.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "Jamendo Track" : "Jamendo Track";
+                var artist = item.TryGetProperty("artist_name", out var aEl) ? aEl.GetString() ?? "Jamendo" : "Jamendo";
+                var dur = item.TryGetProperty("duration", out var dEl) && dEl.TryGetDouble(out var dv) ? Math.Round(dv, 1) : 60;
+                var audio = item.TryGetProperty("audio", out var auEl) ? auEl.GetString() : null;
+                var download = item.TryGetProperty("audiodownload", out var dlEl) ? dlEl.GetString() : null;
+                var finalUrl = !string.IsNullOrWhiteSpace(audio) ? audio : download;
+
+                if (string.IsNullOrWhiteSpace(finalUrl)) continue;
+
+                list.Add(new ExternalFreeMusicTrack(
+                    Id: $"jm_{id}",
+                    Title: CleanMusicTitle(name),
+                    Artist: artist,
+                    Provider: "jamendo",
+                    License: "Creative Commons (Jamendo)",
+                    DurationSeconds: dur,
+                    PreviewUrl: finalUrl,
+                    DownloadUrl: !string.IsNullOrWhiteSpace(download) ? download : finalUrl,
+                    Mood: "Indie"));
+            }
+        }
+        catch
+        {
+            // Mantém resiliência se a API externa oscilar
+        }
+        return list;
+    }
+
+    public async Task<SocialAudioAssetResponse> ImportExternalFreeMusicAsync(ImportExternalMusicRequest request, CancellationToken ct = default)
+    {
+        var sw = Stopwatch.StartNew();
+        if (string.IsNullOrWhiteSpace(request.AudioUrl) || !Uri.TryCreate(request.AudioUrl.Trim(), UriKind.Absolute, out var uri))
+            throw new ArgumentException("URL de áudio inválida.");
+
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Apenas URLs HTTPS confiáveis são permitidas.");
+
+        var host = uri.Host.ToLowerInvariant();
+        var allowed = host == "freesound.org"
+            || host.EndsWith(".freesound.org", StringComparison.Ordinal)
+            || host == "jamendo.com"
+            || host.EndsWith(".jamendo.com", StringComparison.Ordinal);
+
+        if (!allowed)
+            throw new ArgumentException("Provedor de áudio não autorizado.");
+
+        var rawBytes = await _http.GetByteArrayAsync(uri, ct);
+        if (rawBytes.Length == 0)
+            throw new InvalidOperationException("Não foi possível baixar a faixa de áudio.");
+
+        var maxDur = Math.Clamp(request.MaxDurationSeconds <= 0 ? 60 : request.MaxDurationSeconds, 5, 90);
+        var workDir = CreateTempWorkDir();
+        try
+        {
+            var inPath = Path.Combine(workDir, "in.mp3");
+            var outPath = Path.Combine(workDir, "out.mp3");
+            await File.WriteAllBytesAsync(inPath, rawBytes, ct);
+
+            // Normaliza e limita a duração máxima ao projeto (evita arquivos gigantes de 4+ minutos)
+            var trimArgs = $"-y -i \"{inPath}\" -t {maxDur.ToString(CultureInfo.InvariantCulture)} -acodec libmp3lame -b:a 160k \"{outPath}\"";
+            var ok = await RunFfmpegAsync(trimArgs, ct);
+            var finalBytes = ok && File.Exists(outPath) ? await File.ReadAllBytesAsync(outPath, ct) : rawBytes;
+            var probedDur = await ProbeMediaDurationAsync(finalBytes, ".mp3", Math.Min(maxDur, 30), ct);
+            if (probedDur <= 0.5) probedDur = Math.Min(maxDur, 30);
+
+            var safeTitle = new string((request.Title ?? "music").Where(c => char.IsLetterOrDigit(c) || c == '_' || c == '-').Take(28).ToArray());
+            if (string.IsNullOrWhiteSpace(safeTitle)) safeTitle = "music";
+            var outName = $"free_{safeTitle}_{Guid.NewGuid().ToString("N")[..6]}.mp3";
+            var stored = await _storage.SaveAsync("ai/social-music", outName, finalBytes, "audio/mpeg", ct);
+
+            sw.Stop();
+            return new SocialAudioAssetResponse(
+                StorageKey: stored.StorageKey,
+                DownloadUrl: $"/api/v1/files/{stored.StorageKey}",
+                FileName: outName,
+                ContentType: "audio/mpeg",
+                DurationSeconds: Math.Round(probedDur, 1),
+                SizeBytes: finalBytes.Length,
+                ProviderUsed: request.Provider ?? "Biblioteca Free",
+                ElapsedMs: sw.ElapsedMilliseconds);
+        }
+        finally
+        {
+            TryDeleteDir(workDir);
+        }
+    }
+
+    private static string CleanMusicTitle(string raw)
+    {
+        var s = raw.Trim();
+        foreach (var ext in new[] { ".wav", ".mp3", ".ogg", ".flac", ".aiff", ".aif" })
+        {
+            if (s.EndsWith(ext, StringComparison.OrdinalIgnoreCase))
+                s = s[..^ext.Length];
+        }
+        s = s.Replace('_', ' ').Trim();
+        return s.Length > 52 ? s[..52].Trim() + "…" : s;
     }
 
     public async Task<SocialVideoAssetResponse> GenerateShortVideoAsync(SocialGenerateVideoRequest request, CancellationToken ct = default)

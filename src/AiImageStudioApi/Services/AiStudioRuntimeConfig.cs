@@ -32,6 +32,12 @@ public interface IAiStudioRuntimeConfig
     string PixabayApiKey { get; }
     bool PixabayConfigured { get; }
 
+    string FreesoundApiKey { get; }
+    bool FreesoundConfigured { get; }
+
+    string JamendoClientId { get; }
+    bool JamendoConfigured { get; }
+
     string CloudflareAiWorkerUrl { get; }
     string CloudflareAiWorkerApiKey { get; }
     bool CloudflareWorkerConfigured { get; }
@@ -55,6 +61,8 @@ public sealed class AiStudioRuntimeConfig : IAiStudioRuntimeConfig
     private string _elevenLabsKey;
     private string _elevenLabsModelId;
     private string _pixabayApiKey;
+    private string _freesoundApiKey;
+    private string _jamendoClientId;
     private string _cfWorkerUrl;
     private string _cfWorkerApiKey;
     private string _cfAccountId;
@@ -84,6 +92,8 @@ public sealed class AiStudioRuntimeConfig : IAiStudioRuntimeConfig
         _elevenLabsKey = o.ElevenLabsApiKey?.Trim() ?? string.Empty;
         _elevenLabsModelId = string.IsNullOrWhiteSpace(o.ElevenLabsModelId) ? "eleven_multilingual_v2" : o.ElevenLabsModelId.Trim();
         _pixabayApiKey = o.PixabayApiKey?.Trim() ?? string.Empty;
+        _freesoundApiKey = o.FreesoundApiKey?.Trim() ?? string.Empty;
+        _jamendoClientId = o.JamendoClientId?.Trim() ?? string.Empty;
         _cfWorkerUrl = o.CloudflareAiWorkerUrl?.Trim().TrimEnd('/') ?? string.Empty;
         _cfWorkerApiKey = o.CloudflareAiWorkerApiKey?.Trim() ?? string.Empty;
         _cfAccountId = o.CloudflareAiAccountId?.Trim() ?? string.Empty;
@@ -113,6 +123,12 @@ public sealed class AiStudioRuntimeConfig : IAiStudioRuntimeConfig
 
     public string PixabayApiKey { get { lock (_lock) return _pixabayApiKey; } }
     public bool PixabayConfigured { get { lock (_lock) return !string.IsNullOrWhiteSpace(_pixabayApiKey); } }
+
+    public string FreesoundApiKey { get { lock (_lock) return _freesoundApiKey; } }
+    public bool FreesoundConfigured { get { lock (_lock) return !string.IsNullOrWhiteSpace(_freesoundApiKey); } }
+
+    public string JamendoClientId { get { lock (_lock) return _jamendoClientId; } }
+    public bool JamendoConfigured { get { lock (_lock) return !string.IsNullOrWhiteSpace(_jamendoClientId); } }
 
     public string CloudflareAiWorkerUrl { get { lock (_lock) return _cfWorkerUrl; } }
     public string CloudflareAiWorkerApiKey { get { lock (_lock) return _cfWorkerApiKey; } }

@@ -263,6 +263,8 @@ services:
       AiStudio__ElevenLabsApiKey: ${ELEVENLABS_API_KEY:-}
       AiStudio__ElevenLabsModelId: ${ELEVENLABS_MODEL_ID:-eleven_multilingual_v2}
       AiStudio__PixabayApiKey: ${PIXABAY_API_KEY:-}
+      AiStudio__FreesoundApiKey: ${FREESOUND_API_KEY:-}
+      AiStudio__JamendoClientId: ${JAMENDO_CLIENT_ID:-}
       AiStudio__CloudflareAiWorkerUrl: ${CLOUDFLARE_AI_WORKER_URL:-}
       AiStudio__CloudflareAiWorkerApiKey: ${CLOUDFLARE_AI_WORKER_API_KEY:-}
       AiStudio__CloudflareAiAccountId: ${CLOUDFLARE_AI_ACCOUNT_ID:-${R2_ACCOUNT_ID:-}}

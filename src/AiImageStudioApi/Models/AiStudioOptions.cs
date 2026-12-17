@@ -33,6 +33,10 @@ public sealed class AiStudioOptions
     // Banco de Imagens Gratuito (Galeria Integrada — Pixabay)
     public string PixabayApiKey { get; set; } = string.Empty;
 
+    // Bancos de Músicas Gratuitas / Domínio Público (Social Mídia — Freesound CC0 + Jamendo)
+    public string FreesoundApiKey { get; set; } = string.Empty;
+    public string JamendoClientId { get; set; } = string.Empty;
+
     // Cloudflare Workers AI (FLUX.1 [schnell] — 10k Neurons/dia grátis + ~$0.003/img)
     // Suporta Worker dedicado (delicate-surf-21c5) OU chamada direta à REST API da Cloudflare
     public string CloudflareAiWorkerUrl { get; set; } = string.Empty;
