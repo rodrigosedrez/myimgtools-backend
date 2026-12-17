@@ -606,8 +606,20 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
     {
         try
         {
-            // ElevenLabs Multilingual v2 via fal.ai — qualidade broadcast em PT-BR, EN-US e ES-419
-            var voice = voiceProfile.Contains("male", StringComparison.OrdinalIgnoreCase) ? "Brian" : "Rachel";
+            // ElevenLabs Multilingual v2 via fal.ai — 10 vozes de estúdio em PT-BR, EN-US e ES-419
+            var voice = (voiceProfile ?? "female_natural").Trim().ToLowerInvariant() switch
+            {
+                "female_warm" => "Sarah",
+                "female_energetic" => "Jessica",
+                "female_executive" => "Charlotte",
+                "female_young" => "Lily",
+                "male_announcer" or "pt_male" => "Brian",
+                "male_cinematic" => "Adam",
+                "male_conversational" => "Chris",
+                "male_energetic" => "Liam",
+                "male_storyteller" => "George",
+                _ => "Rachel"
+            };
             using var req = new HttpRequestMessage(HttpMethod.Post, "https://fal.run/fal-ai/elevenlabs/tts/multilingual-v2");
             req.Headers.TryAddWithoutValidation("Authorization", $"Key {_config.FalAiApiKey}");
             req.Content = new StringContent(
@@ -781,7 +793,16 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
     {
         try
         {
-            var voice = voiceProfile.Contains("male", StringComparison.OrdinalIgnoreCase) ? "onyx" : "nova";
+            var voice = (voiceProfile ?? "female_natural").Trim().ToLowerInvariant() switch
+            {
+                "female_warm" => "shimmer",
+                "female_energetic" or "female_young" => "coral",
+                "female_executive" => "alloy",
+                "male_announcer" or "male_cinematic" or "pt_male" => "onyx",
+                "male_conversational" or "male_energetic" => "echo",
+                "male_storyteller" => "fable",
+                _ => "nova"
+            };
             using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/audio/speech");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _config.OpenAiApiKey);
             req.Content = new StringContent(
@@ -808,12 +829,48 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         try
         {
             var loc = (locale ?? "pt-BR").ToLowerInvariant();
-            var isMale = voiceProfile.Contains("male", StringComparison.OrdinalIgnoreCase);
+            var profile = (voiceProfile ?? "female_natural").Trim().ToLowerInvariant();
             var voice = loc.StartsWith("en")
-                ? (isMale ? "en-US-GuyNeural" : "en-US-JennyNeural")
+                ? profile switch
+                {
+                    "female_warm" => "en-US-AriaNeural",
+                    "female_energetic" => "en-US-MichelleNeural",
+                    "female_executive" => "en-US-EmmaMultilingualNeural",
+                    "female_young" => "en-US-AnaNeural",
+                    "male_announcer" or "pt_male" => "en-US-GuyNeural",
+                    "male_cinematic" => "en-US-AndrewMultilingualNeural",
+                    "male_conversational" => "en-US-ChristopherNeural",
+                    "male_energetic" => "en-US-BrianMultilingualNeural",
+                    "male_storyteller" => "en-US-SteffanNeural",
+                    _ => "en-US-JennyNeural"
+                }
                 : loc.StartsWith("es")
-                    ? (isMale ? "es-MX-JorgeNeural" : "es-MX-DaliaNeural")
-                    : (isMale ? "pt-BR-AntonioNeural" : "pt-BR-FranciscaNeural");
+                    ? profile switch
+                    {
+                        "female_warm" => "es-ES-ElviraNeural",
+                        "female_energetic" => "es-CO-SalomeNeural",
+                        "female_executive" => "es-AR-ElenaNeural",
+                        "female_young" => "es-MX-LarissaNeural",
+                        "male_announcer" or "pt_male" => "es-MX-JorgeNeural",
+                        "male_cinematic" => "es-ES-AlvaroNeural",
+                        "male_conversational" => "es-CO-GonzaloNeural",
+                        "male_energetic" => "es-AR-TomasNeural",
+                        "male_storyteller" => "es-MX-LibertoNeural",
+                        _ => "es-MX-DaliaNeural"
+                    }
+                    : profile switch
+                    {
+                        "female_warm" => "pt-BR-ThalitaMultilingualNeural",
+                        "female_energetic" => "pt-BR-ManuelaNeural",
+                        "female_executive" => "pt-BR-GiovannaNeural",
+                        "female_young" => "pt-BR-LeticiaNeural",
+                        "male_announcer" or "pt_male" => "pt-BR-AntonioNeural",
+                        "male_cinematic" => "pt-BR-FabioNeural",
+                        "male_conversational" => "pt-BR-DonatoNeural",
+                        "male_energetic" => "pt-BR-JulioNeural",
+                        "male_storyteller" => "pt-BR-ValerioNeural",
+                        _ => "pt-BR-FranciscaNeural"
+                    };
 
             var ratePct = (int)Math.Round((Math.Clamp(speed, 0.7, 1.5) - 1.0) * 100);
             var rateArg = ratePct >= 0 ? $"+{ratePct}%" : $"{ratePct}%";
