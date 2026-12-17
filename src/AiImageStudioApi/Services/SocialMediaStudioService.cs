@@ -135,8 +135,21 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         string ext = ".mp3";
         string providerUsed = "Motor de Voz Local";
 
-        // 1. fal.ai Kokoro TTS (~$0.02 / 1k chars — quando houver saldo ativo)
+        // 1. fal.ai ElevenLabs Multilingual v2 (Qualidade Estúdio Pro — melhor voz neural do mercado em PT-BR, EN-US e ES)
         if (_config.FalAiConfigured)
+        {
+            var elResult = await TryGenerateFalElevenLabsTtsAsync(text, request.VoiceProfile, speed, ct);
+            if (elResult is not null)
+            {
+                audioBytes = elResult.Value.Bytes;
+                contentType = elResult.Value.ContentType;
+                ext = contentType.Contains("wav", StringComparison.OrdinalIgnoreCase) ? ".wav" : ".mp3";
+                providerUsed = "ElevenLabs Multilingual v2 (Pro)";
+            }
+        }
+
+        // 2. fal.ai Kokoro TTS (fallback econômico neural)
+        if (audioBytes is null && _config.FalAiConfigured)
         {
             var falResult = await TryGenerateFalKokoroTtsAsync(text, request.VoiceProfile, request.Locale, speed, ct);
             if (falResult is not null)
@@ -330,12 +343,15 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         byte[]? mp4Bytes = null;
         string providerUsed = "Vídeo IA (Movimento Cinematográfico)";
 
-        // 1. Modo Pro com FAL_API_KEY ativa -> fal.ai LTX-Video (~$0.02-$0.05/clipe)
-        if (isPro && _config.FalAiConfigured)
+        // 1. Modo Pro com FAL_API_KEY ativa -> Kling 1.6 Cinema -> MiniMax Video-01 -> LTX-Video
+        if (_config.FalAiConfigured)
         {
-            mp4Bytes = await TryGenerateFalVideoAsync(prompt, width, height, ct);
-            if (mp4Bytes is not null)
-                providerUsed = "fal.ai LTX-Video (Pro)";
+            var falVid = await TryGenerateFalPremiumVideoAsync(prompt, width, height, dur, ct);
+            if (falVid is not null)
+            {
+                mp4Bytes = falVid.Value.Bytes;
+                providerUsed = falVid.Value.Provider;
+            }
         }
 
         // 2. Motor Multi-Cenas com IA (3 enquadramentos gerados em paralelo + movimento de câmera dinâmico + transições xfade em 30fps)
@@ -585,6 +601,50 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         }
     }
 
+    private async Task<(byte[] Bytes, string ContentType)?> TryGenerateFalElevenLabsTtsAsync(
+        string text, string voiceProfile, double speed, CancellationToken ct)
+    {
+        try
+        {
+            // ElevenLabs Multilingual v2 via fal.ai — qualidade broadcast em PT-BR, EN-US e ES-419
+            var voice = voiceProfile.Contains("male", StringComparison.OrdinalIgnoreCase) ? "Brian" : "Rachel";
+            using var req = new HttpRequestMessage(HttpMethod.Post, "https://fal.run/fal-ai/elevenlabs/tts/multilingual-v2");
+            req.Headers.TryAddWithoutValidation("Authorization", $"Key {_config.FalAiApiKey}");
+            req.Content = new StringContent(
+                JsonSerializer.Serialize(new
+                {
+                    text,
+                    voice,
+                    stability = 0.5,
+                    similarity_boost = 0.78,
+                    speed = Math.Clamp(speed, 0.7, 1.2)
+                }),
+                Encoding.UTF8,
+                "application/json");
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(50));
+            using var res = await _http.SendAsync(req, cts.Token);
+            if (!res.IsSuccessStatusCode) return null;
+
+            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(cts.Token));
+            string? audioUrl = null;
+            if (doc.RootElement.TryGetProperty("audio", out var audioEl) && audioEl.TryGetProperty("url", out var urlEl))
+                audioUrl = urlEl.GetString();
+            if (string.IsNullOrWhiteSpace(audioUrl)) return null;
+
+            using var dl = await _http.GetAsync(audioUrl, cts.Token);
+            if (!dl.IsSuccessStatusCode) return null;
+            var bytes = await dl.Content.ReadAsByteArrayAsync(cts.Token);
+            var ctHeader = dl.Content.Headers.ContentType?.MediaType ?? "audio/mpeg";
+            return bytes.Length > 256 ? (bytes, ctHeader) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private async Task<(byte[] Bytes, string ContentType)?> TryGenerateFalKokoroTtsAsync(
         string text, string voiceProfile, string locale, double speed, CancellationToken ct)
     {
@@ -654,20 +714,46 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         }
     }
 
-    private async Task<byte[]?> TryGenerateFalVideoAsync(string prompt, int width, int height, CancellationToken ct)
+    private async Task<(byte[] Bytes, string Provider)?> TryGenerateFalPremiumVideoAsync(
+        string prompt, int width, int height, int durationSec, CancellationToken ct)
+    {
+        var aspect = width > height ? "16:9" : width < height ? "9:16" : "1:1";
+        var klingDur = durationSec >= 8 ? "10" : "5";
+
+        // 1. Kling 1.6 Standard (qualidade cinematográfica realista)
+        var kling = await TryCallFalVideoEndpointAsync(
+            "https://fal.run/fal-ai/kling-video/v1.6/standard/text-to-video",
+            new { prompt, duration = klingDur, aspect_ratio = aspect },
+            ct);
+        if (kling is not null) return (kling, "Kling 1.6 Cinema (Pro)");
+
+        // 2. MiniMax Video-01 (Hailuo — excelente movimento natural)
+        var minimax = await TryCallFalVideoEndpointAsync(
+            "https://fal.run/fal-ai/minimax/video-01",
+            new { prompt, prompt_optimizer = true },
+            ct);
+        if (minimax is not null) return (minimax, "MiniMax Video-01 (Pro)");
+
+        // 3. LTX-Video (fallback generativo rápido)
+        var ltx = await TryCallFalVideoEndpointAsync(
+            "https://fal.run/fal-ai/ltx-video",
+            new { prompt, aspect_ratio = aspect },
+            ct);
+        if (ltx is not null) return (ltx, "LTX-Video (Pro)");
+
+        return null;
+    }
+
+    private async Task<byte[]?> TryCallFalVideoEndpointAsync(string endpoint, object payload, CancellationToken ct)
     {
         try
         {
-            var aspect = width > height ? "16:9" : width < height ? "9:16" : "1:1";
-            using var req = new HttpRequestMessage(HttpMethod.Post, "https://fal.run/fal-ai/ltx-video");
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpoint);
             req.Headers.TryAddWithoutValidation("Authorization", $"Key {_config.FalAiApiKey}");
-            req.Content = new StringContent(
-                JsonSerializer.Serialize(new { prompt, aspect_ratio = aspect }),
-                Encoding.UTF8,
-                "application/json");
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(120));
+            cts.CancelAfter(TimeSpan.FromSeconds(150));
             using var res = await _http.SendAsync(req, cts.Token);
             if (!res.IsSuccessStatusCode) return null;
 
