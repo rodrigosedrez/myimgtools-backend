@@ -563,51 +563,70 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
     {
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, "https://api.elevenlabs.io/v1/voices");
-            if (_config.ElevenLabsConfigured)
-                req.Headers.TryAddWithoutValidation("xi-api-key", _config.ElevenLabsApiKey);
-
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(TimeSpan.FromSeconds(20));
-            using var res = await _http.SendAsync(req, cts.Token);
-            if (!res.IsSuccessStatusCode) return Array.Empty<SocialNarratorVoiceInfo>();
 
-            using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(cts.Token));
-            if (!doc.RootElement.TryGetProperty("voices", out var voicesEl) || voicesEl.ValueKind != JsonValueKind.Array)
-                return Array.Empty<SocialNarratorVoiceInfo>();
-
-            var result = new List<SocialNarratorVoiceInfo>();
-            foreach (var v in voicesEl.EnumerateArray())
+            HttpResponseMessage? res = null;
+            if (_config.ElevenLabsConfigured)
             {
-                var voiceId = v.TryGetProperty("voice_id", out var idEl) ? idEl.GetString() : null;
-                var name = v.TryGetProperty("name", out var nameEl) ? nameEl.GetString() : null;
-                if (string.IsNullOrWhiteSpace(voiceId) || string.IsNullOrWhiteSpace(name)) continue;
-
-                var previewUrl = v.TryGetProperty("preview_url", out var prevEl) ? prevEl.GetString() ?? string.Empty : string.Empty;
-                var description = v.TryGetProperty("description", out var descEl) ? descEl.GetString() ?? string.Empty : string.Empty;
-                var gender = string.Empty;
-                var useCase = string.Empty;
-                var accent = string.Empty;
-
-                if (v.TryGetProperty("labels", out var labelsEl) && labelsEl.ValueKind == JsonValueKind.Object)
+                using var authReq = new HttpRequestMessage(HttpMethod.Get, "https://api.elevenlabs.io/v1/voices");
+                authReq.Headers.TryAddWithoutValidation("xi-api-key", _config.ElevenLabsApiKey);
+                res = await _http.SendAsync(authReq, cts.Token);
+                if (!res.IsSuccessStatusCode)
                 {
-                    if (labelsEl.TryGetProperty("gender", out var gEl)) gender = gEl.GetString() ?? string.Empty;
-                    if (labelsEl.TryGetProperty("use_case", out var uEl)) useCase = uEl.GetString() ?? string.Empty;
-                    if (labelsEl.TryGetProperty("accent", out var aEl)) accent = aEl.GetString() ?? string.Empty;
-                    if (string.IsNullOrWhiteSpace(description) && labelsEl.TryGetProperty("description", out var ldEl))
-                        description = ldEl.GetString() ?? string.Empty;
+                    // Chaves restritas apenas a Text-to-Speech retornam 401 em /v1/voices; consulta o catálogo público oficial
+                    res.Dispose();
+                    res = null;
                 }
-
-                result.Add(new SocialNarratorVoiceInfo(
-                    VoiceId: voiceId.Trim(),
-                    Name: name.Trim(),
-                    Gender: gender.Trim().ToLowerInvariant(),
-                    UseCase: useCase.Trim(),
-                    Accent: accent.Trim(),
-                    Description: description.Trim(),
-                    PreviewUrl: previewUrl.Trim()));
             }
-            return result;
+
+            if (res is null)
+            {
+                using var pubReq = new HttpRequestMessage(HttpMethod.Get, "https://api.elevenlabs.io/v1/voices");
+                res = await _http.SendAsync(pubReq, cts.Token);
+            }
+
+            using (res)
+            {
+                if (!res.IsSuccessStatusCode) return Array.Empty<SocialNarratorVoiceInfo>();
+
+                using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(cts.Token));
+                if (!doc.RootElement.TryGetProperty("voices", out var voicesEl) || voicesEl.ValueKind != JsonValueKind.Array)
+                    return Array.Empty<SocialNarratorVoiceInfo>();
+
+                var result = new List<SocialNarratorVoiceInfo>();
+                foreach (var v in voicesEl.EnumerateArray())
+                {
+                    var voiceId = v.TryGetProperty("voice_id", out var idEl) ? idEl.GetString() : null;
+                    var name = v.TryGetProperty("name", out var nameEl) ? nameEl.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(voiceId) || string.IsNullOrWhiteSpace(name)) continue;
+
+                    var previewUrl = v.TryGetProperty("preview_url", out var prevEl) ? prevEl.GetString() ?? string.Empty : string.Empty;
+                    var description = v.TryGetProperty("description", out var descEl) ? descEl.GetString() ?? string.Empty : string.Empty;
+                    var gender = string.Empty;
+                    var useCase = string.Empty;
+                    var accent = string.Empty;
+
+                    if (v.TryGetProperty("labels", out var labelsEl) && labelsEl.ValueKind == JsonValueKind.Object)
+                    {
+                        if (labelsEl.TryGetProperty("gender", out var gEl)) gender = gEl.GetString() ?? string.Empty;
+                        if (labelsEl.TryGetProperty("use_case", out var uEl)) useCase = uEl.GetString() ?? string.Empty;
+                        if (labelsEl.TryGetProperty("accent", out var aEl)) accent = aEl.GetString() ?? string.Empty;
+                        if (string.IsNullOrWhiteSpace(description) && labelsEl.TryGetProperty("description", out var ldEl))
+                            description = ldEl.GetString() ?? string.Empty;
+                    }
+
+                    result.Add(new SocialNarratorVoiceInfo(
+                        VoiceId: voiceId.Trim(),
+                        Name: name.Trim(),
+                        Gender: gender.Trim().ToLowerInvariant(),
+                        UseCase: useCase.Trim(),
+                        Accent: accent.Trim(),
+                        Description: description.Trim(),
+                        PreviewUrl: previewUrl.Trim()));
+                }
+                return result;
+            }
         }
         catch
         {
