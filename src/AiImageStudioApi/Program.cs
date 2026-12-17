@@ -597,8 +597,19 @@ aiGroup.MapPost("/social/tts", async (
     if (string.IsNullOrWhiteSpace(request.Text))
         return Results.BadRequest(new { message = "Informe o texto para gerar o áudio." });
 
-    var res = await social.GenerateTtsAsync(request, ct);
-    return Results.Ok(res);
+    try
+    {
+        var res = await social.GenerateTtsAsync(request, ct);
+        return Results.Ok(res);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { message = ex.Message });
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { message = ex.Message });
+    }
 }).RequireAuthorization("media.write").DisableAntiforgery();
 
 aiGroup.MapPost("/social/voice-change", async (
@@ -614,11 +625,22 @@ aiGroup.MapPost("/social/voice-change", async (
     if (file is null || file.Length == 0)
         return Results.BadRequest(new { message = "Envie um arquivo de áudio válido." });
 
-    var targetVoice = string.IsNullOrWhiteSpace(form["targetVoice"]) ? "announcer" : form["targetVoice"].ToString().Trim();
+    var targetVoice = form["targetVoice"].ToString().Trim();
     using var ms = new MemoryStream();
     await file.CopyToAsync(ms, ct);
-    var res = await social.TransformVoiceAsync(ms.ToArray(), file.FileName, targetVoice, ct);
-    return Results.Ok(res);
+    try
+    {
+        var res = await social.TransformVoiceAsync(ms.ToArray(), file.FileName, targetVoice, ct);
+        return Results.Ok(res);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { message = ex.Message });
+    }
+    catch (ArgumentException ex)
+    {
+        return Results.BadRequest(new { message = ex.Message });
+    }
 }).RequireAuthorization("media.write").DisableAntiforgery();
 
 aiGroup.MapPost("/social/generate-video", async (
