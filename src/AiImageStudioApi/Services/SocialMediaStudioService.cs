@@ -278,16 +278,20 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
             var outPath = Path.Combine(workDir, "out.mp3");
             await File.WriteAllBytesAsync(inPath, audioBytes, ct);
 
-            // Perfis DSP de transformação vocal em tempo real (custo $0.0000 via FFmpeg)
-            var filter = (targetVoice ?? "announcer").Trim().ToLowerInvariant() switch
+            // Perfis DSP de fallback (alinhados aos 10 perfis unificados de voz quando ElevenLabs STS não estiver ativo)
+            var filter = normalizedTarget switch
             {
-                "feminine" => "asetrate=44100*1.18,aresample=44100,atempo=0.847,equalizer=f=3200:t=q:w=1.2:g=3,acompressor=threshold=-18dB:ratio=3",
-                "masculine" => "asetrate=44100*0.84,aresample=44100,atempo=1.19,equalizer=f=180:t=q:w=1.0:g=4,acompressor=threshold=-18dB:ratio=3",
-                "youth" => "asetrate=44100*1.12,aresample=44100,atempo=0.893,highpass=f=120,acompressor=threshold=-16dB:ratio=2.5",
-                "cinematic" => "asetrate=44100*0.78,aresample=44100,atempo=1.282,equalizer=f=120:t=q:w=1.0:g=6,aecho=0.8:0.7:35:0.25,acompressor=threshold=-20dB:ratio=4",
-                "podcast" => "highpass=f=85,equalizer=f=150:t=q:w=1.2:g=3,equalizer=f=4500:t=q:w=1.4:g=2.5,acompressor=threshold=-18dB:ratio=3.5,dynaudnorm",
+                "female_natural" or "feminine" => "asetrate=44100*1.16,aresample=44100,atempo=0.862,equalizer=f=3200:t=q:w=1.2:g=3,acompressor=threshold=-18dB:ratio=3",
+                "female_warm" => "asetrate=44100*1.12,aresample=44100,atempo=0.893,equalizer=f=2400:t=q:w=1.2:g=2,lowpass=f=8500,acompressor=threshold=-18dB:ratio=2.5",
+                "female_energetic" => "asetrate=44100*1.20,aresample=44100,atempo=0.833,equalizer=f=4000:t=q:w=1.2:g=3.5,acompressor=threshold=-16dB:ratio=3",
+                "female_executive" => "asetrate=44100*1.10,aresample=44100,atempo=0.909,highpass=f=90,equalizer=f=3000:t=q:w=1.1:g=2.5,dynaudnorm",
+                "female_young" or "youth" => "asetrate=44100*1.22,aresample=44100,atempo=0.820,highpass=f=120,acompressor=threshold=-16dB:ratio=2.5",
+                "male_cinematic" or "cinematic" => "asetrate=44100*0.78,aresample=44100,atempo=1.282,equalizer=f=120:t=q:w=1.0:g=6,aecho=0.8:0.7:35:0.25,acompressor=threshold=-20dB:ratio=4",
+                "male_conversational" or "podcast" => "asetrate=44100*0.92,aresample=44100,atempo=1.087,highpass=f=85,equalizer=f=150:t=q:w=1.2:g=3,equalizer=f=4500:t=q:w=1.4:g=2.5,acompressor=threshold=-18dB:ratio=3.5,dynaudnorm",
+                "male_energetic" => "asetrate=44100*0.95,aresample=44100,atempo=1.053,equalizer=f=3600:t=q:w=1.2:g=3,acompressor=threshold=-16dB:ratio=3",
+                "male_storyteller" => "asetrate=44100*0.86,aresample=44100,atempo=1.163,equalizer=f=140:t=q:w=1.0:g=4,lowpass=f=9000,acompressor=threshold=-18dB:ratio=3",
                 "robot" => "asetrate=44100*0.92,aresample=44100,atempo=1.087,flanger=delay=4:depth=3:regen=40:speed=2,aecho=0.8:0.88:20:0.4",
-                _ => "asetrate=44100*0.88,aresample=44100,atempo=1.136,equalizer=f=160:t=q:w=1.0:g=4,equalizer=f=3800:t=q:w=1.2:g=2.5,acompressor=threshold=-18dB:ratio=3.5"
+                _ => "asetrate=44100*0.84,aresample=44100,atempo=1.19,equalizer=f=160:t=q:w=1.0:g=4,equalizer=f=3800:t=q:w=1.2:g=2.5,acompressor=threshold=-18dB:ratio=3.5"
             };
 
             var ok = await RunFfmpegAsync($"-y -i \"{inPath}\" -af \"{filter}\" -ar 44100 -ac 2 -b:a 160k \"{outPath}\"", ct);
@@ -638,7 +642,7 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         }
     }
 
-    private static string ResolveOfficialElevenLabsVoiceId(string voiceProfile) =>
+    public static string ResolveOfficialElevenLabsVoiceId(string voiceProfile) =>
         (voiceProfile ?? "female_natural").Trim().ToLowerInvariant() switch
         {
             // 10 vozes oficiais ElevenLabs (disponíveis em todas as contas)
