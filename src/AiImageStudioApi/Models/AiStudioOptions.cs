@@ -26,10 +26,15 @@ public sealed class AiStudioOptions
     public string OpenAiApiKey { get; set; } = string.Empty;
     public string OpenAiModel { get; set; } = "gpt-4o-mini";
 
+    // ElevenLabs API Oficial (Vozes Neurais Humanas HD + Speech-to-Speech Voice Changer)
+    public string ElevenLabsApiKey { get; set; } = string.Empty;
+    public string ElevenLabsModelId { get; set; } = "eleven_multilingual_v2";
+
     // Banco de Imagens Gratuito (Galeria Integrada — Pixabay)
     public string PixabayApiKey { get; set; } = string.Empty;
 
-    // Cloudflare Workers AI (FLUX.1 [schnell] — Worker dedicado OU chamada direta à REST API)
+    // Cloudflare Workers AI (FLUX.1 [schnell] — 10k Neurons/dia grátis + ~$0.003/img)
+    // Suporta Worker dedicado (delicate-surf-21c5) OU chamada direta à REST API da Cloudflare
     public string CloudflareAiWorkerUrl { get; set; } = string.Empty;
     public string CloudflareAiWorkerApiKey { get; set; } = string.Empty;
     public string CloudflareAiAccountId { get; set; } = string.Empty;

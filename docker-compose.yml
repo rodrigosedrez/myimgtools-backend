@@ -260,6 +260,8 @@ services:
       AiStudio__GeminiApiKey: ${GEMINI_API_KEY:-}
       AiStudio__OpenAiApiKey: ${OPENAI_API_KEY:-}
       AiStudio__OpenAiModel: ${OPENAI_MODEL:-gpt-4o-mini}
+      AiStudio__ElevenLabsApiKey: ${ELEVENLABS_API_KEY:-}
+      AiStudio__ElevenLabsModelId: ${ELEVENLABS_MODEL_ID:-eleven_multilingual_v2}
       AiStudio__PixabayApiKey: ${PIXABAY_API_KEY:-}
       AiStudio__CloudflareAiWorkerUrl: ${CLOUDFLARE_AI_WORKER_URL:-}
       AiStudio__CloudflareAiWorkerApiKey: ${CLOUDFLARE_AI_WORKER_API_KEY:-}

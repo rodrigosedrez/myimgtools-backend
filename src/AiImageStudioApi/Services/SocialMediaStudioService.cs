@@ -135,8 +135,21 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         string ext = ".mp3";
         string providerUsed = "Motor de Voz Local";
 
-        // 1. fal.ai ElevenLabs Multilingual v2 (Qualidade Estúdio Pro — melhor voz neural do mercado em PT-BR, EN-US e ES)
-        if (_config.FalAiConfigured)
+        // 0. ElevenLabs API Oficial (Padrão Ouro — 10 narradores humanos HD em PT-BR, EN-US e ES-419)
+        if (_config.ElevenLabsConfigured)
+        {
+            var directEl = await TryGenerateDirectElevenLabsTtsAsync(text, request.VoiceProfile, speed, ct);
+            if (directEl is not null)
+            {
+                audioBytes = directEl.Value.Bytes;
+                contentType = directEl.Value.ContentType;
+                ext = ".mp3";
+                providerUsed = "ElevenLabs Official (Multilingual v2)";
+            }
+        }
+
+        // 1. fal.ai ElevenLabs Multilingual v2 (Qualidade Estúdio Pro via fal.ai)
+        if (audioBytes is null && _config.FalAiConfigured)
         {
             var elResult = await TryGenerateFalElevenLabsTtsAsync(text, request.VoiceProfile, speed, ct);
             if (elResult is not null)
@@ -231,6 +244,30 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         var sw = Stopwatch.StartNew();
         if (audioBytes is null || audioBytes.Length == 0)
             throw new ArgumentException("Envie um arquivo de áudio válido.");
+
+        var normalizedTarget = (targetVoice ?? "announcer").Trim().ToLowerInvariant();
+
+        // 1. ElevenLabs Speech-to-Speech Oficial (troca de voz 100% humana preservando ritmo e emoção!)
+        if (_config.ElevenLabsConfigured && normalizedTarget != "robot")
+        {
+            var stsBytes = await TryTransformVoiceElevenLabsStsAsync(audioBytes, fileName, normalizedTarget, ct);
+            if (stsBytes is { Length: > 256 })
+            {
+                var stsDur = await ProbeMediaDurationAsync(stsBytes, ".mp3", 5.0, ct);
+                var stsName = $"voice_el_{normalizedTarget}_{DateTime.UtcNow:HHmmss}.mp3";
+                var stsStored = await _storage.SaveAsync("ai/social-audio", stsName, stsBytes, "audio/mpeg", ct);
+                sw.Stop();
+                return new SocialAudioAssetResponse(
+                    StorageKey: stsStored.StorageKey,
+                    DownloadUrl: $"/api/v1/files/{stsStored.StorageKey}",
+                    FileName: stsName,
+                    ContentType: "audio/mpeg",
+                    DurationSeconds: Math.Round(stsDur, 2),
+                    SizeBytes: stsBytes.Length,
+                    ProviderUsed: $"ElevenLabs Speech-to-Speech ({normalizedTarget})",
+                    ElapsedMs: sw.ElapsedMilliseconds);
+            }
+        }
 
         var workDir = CreateTempWorkDir();
         try
@@ -598,6 +635,97 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         finally
         {
             TryDeleteDir(workDir);
+        }
+    }
+
+    private static string ResolveOfficialElevenLabsVoiceId(string voiceProfile) =>
+        (voiceProfile ?? "female_natural").Trim().ToLowerInvariant() switch
+        {
+            // 10 vozes oficiais ElevenLabs (disponíveis em todas as contas)
+            "female_warm" => "EXAVITQu4vr4xnSDxMaL",          // Sarah (Warm & Soft)
+            "female_energetic" => "cgSgspJ2msm6clMCkdW9",     // Jessica (Energetic Reels)
+            "female_executive" => "XB0fDUnXU5powFXDhCwa",     // Charlotte (Commercial)
+            "female_young" or "youth" => "pFZP5JQG7iQjIQuC4Bku", // Lily (Young Creator)
+            "feminine" => "21m00Tcm4TlvDq8ikWAM",             // Rachel (Natural Female)
+            "male_announcer" or "pt_male" or "announcer" or "masculine" => "nPczCjzI2devNBz1zQrb", // Brian (Pro Announcer)
+            "male_cinematic" or "cinematic" => "pNInz6obpgDQGcFmaJgB", // Adam (Cinematic Trailer)
+            "male_conversational" or "podcast" => "iP95p4xoKVk53GoZ742B", // Chris (Podcast)
+            "male_energetic" => "TX3LPaxmHKxFdv7VOQHJ",       // Liam (Dynamic Youth)
+            "male_storyteller" => "JBFqnCBsd6RMkjVDRZzb",     // George (Documentary)
+            _ => "21m00Tcm4TlvDq8ikWAM"                       // Rachel (Default Natural)
+        };
+
+    private async Task<(byte[] Bytes, string ContentType)?> TryGenerateDirectElevenLabsTtsAsync(
+        string text, string voiceProfile, double speed, CancellationToken ct)
+    {
+        try
+        {
+            var voiceId = ResolveOfficialElevenLabsVoiceId(voiceProfile);
+            var endpoint = $"https://api.elevenlabs.io/v1/text-to-speech/{voiceId}?output_format=mp3_44100_128";
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpoint);
+            req.Headers.TryAddWithoutValidation("xi-api-key", _config.ElevenLabsApiKey);
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("audio/mpeg"));
+            req.Content = new StringContent(
+                JsonSerializer.Serialize(new
+                {
+                    text,
+                    model_id = _config.ElevenLabsModelId,
+                    voice_settings = new
+                    {
+                        stability = 0.48,
+                        similarity_boost = 0.78,
+                        style = 0.35,
+                        use_speaker_boost = true,
+                        speed = Math.Clamp(speed, 0.7, 1.2)
+                    }
+                }),
+                Encoding.UTF8,
+                "application/json");
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(50));
+            using var res = await _http.SendAsync(req, cts.Token);
+            if (!res.IsSuccessStatusCode) return null;
+
+            var bytes = await res.Content.ReadAsByteArrayAsync(cts.Token);
+            return bytes.Length > 256 ? (bytes, "audio/mpeg") : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<byte[]?> TryTransformVoiceElevenLabsStsAsync(
+        byte[] audioBytes, string fileName, string targetVoice, CancellationToken ct)
+    {
+        try
+        {
+            var voiceId = ResolveOfficialElevenLabsVoiceId(targetVoice);
+            var endpoint = $"https://api.elevenlabs.io/v1/speech-to-speech/{voiceId}?output_format=mp3_44100_128";
+            using var form = new MultipartFormDataContent();
+            var audioContent = new ByteArrayContent(audioBytes);
+            audioContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            form.Add(audioContent, "audio", string.IsNullOrWhiteSpace(fileName) ? "input.mp3" : fileName);
+            form.Add(new StringContent("eleven_multilingual_sts_v2"), "model_id");
+            form.Add(new StringContent("{\"stability\":0.5,\"similarity_boost\":0.8,\"style\":0.25,\"use_speaker_boost\":true}"), "voice_settings");
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpoint);
+            req.Headers.TryAddWithoutValidation("xi-api-key", _config.ElevenLabsApiKey);
+            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("audio/mpeg"));
+            req.Content = form;
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(60));
+            using var res = await _http.SendAsync(req, cts.Token);
+            if (!res.IsSuccessStatusCode) return null;
+
+            var bytes = await res.Content.ReadAsByteArrayAsync(cts.Token);
+            return bytes.Length > 256 ? bytes : null;
+        }
+        catch
+        {
+            return null;
         }
     }
 

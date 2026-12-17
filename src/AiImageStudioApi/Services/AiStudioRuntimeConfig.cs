@@ -25,6 +25,10 @@ public interface IAiStudioRuntimeConfig
     string OpenAiModel { get; }
     bool OpenAiConfigured { get; }
 
+    string ElevenLabsApiKey { get; }
+    string ElevenLabsModelId { get; }
+    bool ElevenLabsConfigured { get; }
+
     string PixabayApiKey { get; }
     bool PixabayConfigured { get; }
 
@@ -48,6 +52,8 @@ public sealed class AiStudioRuntimeConfig : IAiStudioRuntimeConfig
     private string _geminiModel;
     private string _openAiKey;
     private string _openAiModel;
+    private string _elevenLabsKey;
+    private string _elevenLabsModelId;
     private string _pixabayApiKey;
     private string _cfWorkerUrl;
     private string _cfWorkerApiKey;
@@ -75,6 +81,8 @@ public sealed class AiStudioRuntimeConfig : IAiStudioRuntimeConfig
         _geminiModel = string.IsNullOrWhiteSpace(o.GeminiImageModel) ? "gemini-2.5-flash-image" : o.GeminiImageModel;
         _openAiKey = o.OpenAiApiKey?.Trim() ?? string.Empty;
         _openAiModel = string.IsNullOrWhiteSpace(o.OpenAiModel) ? "gpt-4o-mini" : o.OpenAiModel.Trim();
+        _elevenLabsKey = o.ElevenLabsApiKey?.Trim() ?? string.Empty;
+        _elevenLabsModelId = string.IsNullOrWhiteSpace(o.ElevenLabsModelId) ? "eleven_multilingual_v2" : o.ElevenLabsModelId.Trim();
         _pixabayApiKey = o.PixabayApiKey?.Trim() ?? string.Empty;
         _cfWorkerUrl = o.CloudflareAiWorkerUrl?.Trim().TrimEnd('/') ?? string.Empty;
         _cfWorkerApiKey = o.CloudflareAiWorkerApiKey?.Trim() ?? string.Empty;
@@ -98,6 +106,10 @@ public sealed class AiStudioRuntimeConfig : IAiStudioRuntimeConfig
     public string OpenAiApiKey { get { lock (_lock) return _openAiKey; } }
     public string OpenAiModel { get { lock (_lock) return _openAiModel; } }
     public bool OpenAiConfigured { get { lock (_lock) return !string.IsNullOrWhiteSpace(_openAiKey); } }
+
+    public string ElevenLabsApiKey { get { lock (_lock) return _elevenLabsKey; } }
+    public string ElevenLabsModelId { get { lock (_lock) return _elevenLabsModelId; } }
+    public bool ElevenLabsConfigured { get { lock (_lock) return !string.IsNullOrWhiteSpace(_elevenLabsKey); } }
 
     public string PixabayApiKey { get { lock (_lock) return _pixabayApiKey; } }
     public bool PixabayConfigured { get { lock (_lock) return !string.IsNullOrWhiteSpace(_pixabayApiKey); } }
