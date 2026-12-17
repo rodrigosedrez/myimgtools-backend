@@ -292,13 +292,13 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
                 "cinematic-pulse" => "0.22*sin(2*PI*110*t)*(0.6+0.4*sin(2*PI*0.5*t))+0.14*sin(2*PI*164.81*t)+0.10*sin(2*PI*220*t)*abs(sin(PI*1.6*t))+0.08*sin(2*PI*329.63*t)",
                 "corporate-focus" => "0.16*sin(2*PI*293.66*t)*abs(sin(PI*1.8*t))+0.13*sin(2*PI*369.99*t)+0.12*sin(2*PI*440*t)*(0.5+0.5*cos(PI*3.6*t))+0.10*sin(2*PI*146.83*t)",
                 "warm-acoustic" => "0.18*sin(2*PI*220*t)*exp(-1.5*mod(t,1.33))+0.14*sin(2*PI*277.18*t)*exp(-1.8*mod(t+0.33,1.33))+0.12*sin(2*PI*329.63*t)*exp(-1.5*mod(t+0.66,1.33))",
-                "tech-electro" => "0.18*sin(2*PI*146.83*t)*exp(-6*mod(t,0.48))+0.14*sin(2*PI*293.66*t)*(mod(t,0.24)<0.12)+0.10*sin(2*PI*587.33*t)*abs(sin(PI*2.06*t))",
+                "tech-electro" => "0.18*sin(2*PI*146.83*t)*exp(-6*mod(t,0.48))+0.14*sin(2*PI*293.66*t)*lt(mod(t,0.24),0.12)+0.10*sin(2*PI*587.33*t)*abs(sin(PI*2.06*t))",
                 _ => "0.17*sin(2*PI*196*t)*(0.7+0.3*sin(2*PI*0.35*t))+0.13*sin(2*PI*246.94*t)+0.11*sin(2*PI*293.66*t)+0.09*sin(2*PI*98*t)*exp(-3*mod(t,0.73))"
             };
 
             var fadeOutStart = Math.Max(0.5, dur - 1.5).ToString("0.##", CultureInfo.InvariantCulture);
             var durStr = dur.ToString(CultureInfo.InvariantCulture);
-            var args = $"-y -f lavfi -i \"aevalsrc={expr}|{expr}:s=44100:d={durStr}\" -af \"lowpass=f=3600,aecho=0.8:0.75:40:0.25,afade=t=in:st=0:d=0.8,afade=t=out:st={fadeOutStart}:d=1.4\" -b:a 160k \"{outPath}\"";
+            var args = $"-y -f lavfi -i \"aevalsrc='{expr}|{expr}':s=44100:d={durStr}\" -af \"lowpass=f=3600,aecho=0.8:0.75:40:0.25,afade=t=in:st=0:d=0.8,afade=t=out:st={fadeOutStart}:d=1.4\" -b:a 160k \"{outPath}\"";
 
             var ok = await RunFfmpegAsync(args, ct);
             if (!ok || !File.Exists(outPath))

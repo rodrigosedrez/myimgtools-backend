@@ -594,8 +594,15 @@ aiGroup.MapPost("/social/free-music/{trackId}", async (
     ISocialMediaStudioService social,
     CancellationToken ct) =>
 {
-    var res = await social.GenerateFreeMusicTrackAsync(trackId, durationSeconds ?? 15, ct);
-    return Results.Ok(res);
+    try
+    {
+        var res = await social.GenerateFreeMusicTrackAsync(trackId, durationSeconds ?? 15, ct);
+        return Results.Ok(res);
+    }
+    catch (InvalidOperationException ex)
+    {
+        return Results.BadRequest(new { message = ex.Message });
+    }
 }).RequireAuthorization("media.write").DisableAntiforgery();
 
 aiGroup.MapPost("/social/tts", async (
