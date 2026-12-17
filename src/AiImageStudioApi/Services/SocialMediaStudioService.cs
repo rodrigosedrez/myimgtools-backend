@@ -359,11 +359,7 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         var prov = (provider ?? "auto").Trim().ToLowerInvariant();
         var q = (query ?? string.Empty).Trim();
         var cat = (category ?? string.Empty).Trim();
-        var effectiveQuery = !string.IsNullOrWhiteSpace(q)
-            ? q
-            : !string.IsNullOrWhiteSpace(cat)
-                ? cat
-                : "background music loop";
+        var effectiveQuery = !string.IsNullOrWhiteSpace(q) ? q : cat;
 
         var results = new List<ExternalFreeMusicTrack>();
         var usedProviders = new List<string>();
@@ -373,7 +369,8 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
 
         if (wantFreesound && _config.FreesoundConfigured)
         {
-            var fs = await QueryFreesoundCc0Async(effectiveQuery, ct);
+            var fsQuery = string.IsNullOrWhiteSpace(effectiveQuery) ? "music" : effectiveQuery;
+            var fs = await QueryFreesoundCc0Async(fsQuery, ct);
             if (fs.Count > 0)
             {
                 results.AddRange(fs);
@@ -394,7 +391,7 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         return new FreeMusicSearchResponse(
             FreesoundConfigured: _config.FreesoundConfigured,
             JamendoConfigured: _config.JamendoConfigured,
-            ProviderUsed: usedProviders.Count > 0 ? string.Join(" + ", usedProviders) : "local",
+            ProviderUsed: usedProviders.Count > 0 ? string.Join(" + ", usedProviders) : "none",
             Tracks: results);
     }
 
@@ -456,8 +453,10 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         var list = new List<ExternalFreeMusicTrack>();
         try
         {
-            var encodedQ = Uri.EscapeDataString(query);
-            var url = $"https://api.jamendo.com/v3.0/tracks/?client_id={Uri.EscapeDataString(_config.JamendoClientId)}&format=json&limit=15&audioformat=mp32&audiodownload_allowed=true&fuzzytags={encodedQ}&order=popularity_total";
+            var searchParam = string.IsNullOrWhiteSpace(query)
+                ? string.Empty
+                : $"&search={Uri.EscapeDataString(query)}";
+            var url = $"https://api.jamendo.com/v3.0/tracks/?client_id={Uri.EscapeDataString(_config.JamendoClientId)}&format=json&limit=15&audioformat=mp32&audiodownload_allowed=true{searchParam}&order=popularity_total";
 
             using var resp = await _http.GetAsync(url, ct);
             if (!resp.IsSuccessStatusCode) return list;
