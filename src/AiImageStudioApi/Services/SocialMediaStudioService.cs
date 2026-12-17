@@ -86,6 +86,7 @@ public sealed record SocialVideoTrackSpec(
 public interface ISocialMediaStudioService
 {
     Task<SocialNarratorCatalogResponse> GetNarratorVoicesAsync(CancellationToken ct = default);
+    Task<byte[]?> GetLocalizedSampleDemoMp3Async(string locale, CancellationToken ct = default);
     IReadOnlyList<FreeMusicTrackInfo> GetFreeMusicCatalog();
     Task<SocialAudioAssetResponse> GenerateTtsAsync(SocialTtsRequest request, CancellationToken ct = default);
     Task<SocialAudioAssetResponse> TransformVoiceAsync(byte[] audioBytes, string fileName, string targetVoice, CancellationToken ct = default);
@@ -167,6 +168,44 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         }
 
         return new SocialNarratorCatalogResponse(_config.ElevenLabsConfigured, list);
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte[]> _localizedDemoCache = new();
+
+    public async Task<byte[]?> GetLocalizedSampleDemoMp3Async(string locale, CancellationToken ct = default)
+    {
+        var loc = (locale ?? "pt-BR").Trim().ToLowerInvariant();
+        var langKey = loc.StartsWith("en") ? "en-us" : loc.StartsWith("es") ? "es-419" : "pt-br";
+        if (_localizedDemoCache.TryGetValue(langKey, out var cached) && cached.Length > 256)
+            return cached;
+
+        var cacheDir = Path.Combine(Path.GetTempPath(), "myimgtools_demo_cache");
+        Directory.CreateDirectory(cacheDir);
+        var cacheFile = Path.Combine(cacheDir, $"elevenlabs_demo_{langKey}.mp3");
+        if (File.Exists(cacheFile) && new FileInfo(cacheFile).Length > 256)
+        {
+            var diskBytes = await File.ReadAllBytesAsync(cacheFile, ct);
+            _localizedDemoCache[langKey] = diskBytes;
+            return diskBytes;
+        }
+
+        if (!_config.ElevenLabsConfigured)
+            return null;
+
+        var sampleText = langKey switch
+        {
+            "en-us" => "Hi! This is a real studio narration sample created with AI inside MyImgTools.",
+            "es-419" => "¡Hola! Esta es una muestra real de narración profesional creada con inteligencia artificial en MyImgTools.",
+            _ => "Olá! Este é um exemplo real de narração profissional criada com inteligência artificial no MyImgTools."
+        };
+
+        // Sarah (EXAVITQu4vr4xnSDxMaL) — voz oficial expressiva e natural nos 3 idiomas
+        var generated = await TryGenerateDirectElevenLabsTtsAsync(sampleText, "EXAVITQu4vr4xnSDxMaL", 1.0, ct);
+        if (generated is null) return null;
+
+        _localizedDemoCache[langKey] = generated.Value.Bytes;
+        try { await File.WriteAllBytesAsync(cacheFile, generated.Value.Bytes, ct); } catch { }
+        return generated.Value.Bytes;
     }
 
     public async Task<SocialAudioAssetResponse> GenerateTtsAsync(SocialTtsRequest request, CancellationToken ct = default)
