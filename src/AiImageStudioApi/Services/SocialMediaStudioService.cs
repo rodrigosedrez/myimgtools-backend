@@ -135,7 +135,7 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         string ext = ".mp3";
         string providerUsed = "Motor de Voz Local";
 
-        // 1. fal.ai Kokoro TTS (~$0.02 / 1k chars — ultra-econômico e natural em PT-BR, EN-US e ES)
+        // 1. fal.ai Kokoro TTS (~$0.02 / 1k chars — quando houver saldo ativo)
         if (_config.FalAiConfigured)
         {
             var falResult = await TryGenerateFalKokoroTtsAsync(text, request.VoiceProfile, request.Locale, speed, ct);
@@ -148,7 +148,33 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
             }
         }
 
-        // 2. Fallback Cloudflare Workers AI MeloTTS (quando configurado)
+        // 2. OpenAI Neural TTS (tts-1) quando configurado
+        if (audioBytes is null && _config.OpenAiConfigured)
+        {
+            var oaResult = await TryGenerateOpenAiTtsAsync(text, request.VoiceProfile, speed, ct);
+            if (oaResult is not null)
+            {
+                audioBytes = oaResult.Value.Bytes;
+                contentType = oaResult.Value.ContentType;
+                ext = ".mp3";
+                providerUsed = "OpenAI Neural TTS";
+            }
+        }
+
+        // 3. Microsoft Edge Neural TTS (vozes neurais humanas reais em PT-BR, EN-US e ES-419 — gratuito e cristalino)
+        if (audioBytes is null)
+        {
+            var edgeBytes = await TryGenerateEdgeNeuralTtsAsync(text, request.VoiceProfile, request.Locale, speed, ct);
+            if (edgeBytes is { Length: > 256 })
+            {
+                audioBytes = edgeBytes;
+                contentType = "audio/mpeg";
+                ext = ".mp3";
+                providerUsed = "Neural Voice HD";
+            }
+        }
+
+        // 4. Fallback Cloudflare Workers AI MeloTTS (EN/ES)
         if (audioBytes is null && !string.IsNullOrWhiteSpace(_config.CloudflareAiAccountId) && !string.IsNullOrWhiteSpace(_config.CloudflareAiApiToken))
         {
             var cfResult = await TryGenerateCloudflareTtsAsync(text, request.Locale, ct);
@@ -161,14 +187,14 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
             }
         }
 
-        // 3. Fallback local garantido via FFmpeg (nunca retorna 500 — gera faixa de locução temporizada)
-        var estDuration = Math.Clamp(Math.Round(text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length / (2.4 * speed), 1), 3.0, 45.0);
+        // 5. Fallback offline com fala real via espeak-ng (nunca gera bipe inaudível)
+        var estDuration = Math.Clamp(Math.Round(text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length / (2.4 * speed), 1), 2.0, 45.0);
         if (audioBytes is null)
         {
-            audioBytes = await SynthesizeLocalVoiceStubMp3Async(estDuration, request.VoiceProfile, ct);
+            audioBytes = await SynthesizeOfflineEspeakMp3Async(text, request.VoiceProfile, request.Locale, speed, ct);
             contentType = "audio/mpeg";
             ext = ".mp3";
-            providerUsed = "Estúdio Local (Preview)";
+            providerUsed = "Voz Local Offline";
         }
 
         var actualDuration = await ProbeMediaDurationAsync(audioBytes, ext, estDuration, ct);
@@ -312,28 +338,36 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
                 providerUsed = "fal.ai LTX-Video (Pro)";
         }
 
-        // 2. Fallback inteligente econômico: gera cena ultra-nítida via Cloudflare FLUX.1 + animação Ken Burns em 30fps via FFmpeg
+        // 2. Motor Multi-Cenas com IA (3 enquadramentos gerados em paralelo + movimento de câmera dinâmico + transições xfade em 30fps)
         if (mp4Bytes is null)
         {
-            byte[] keyframeBytes;
+            var scenes = new List<byte[]>();
             if (_cloudflareAi is { IsConfigured: true })
             {
-                var cf = await _cloudflareAi.GenerateImageAsync(
-                    $"{prompt}, cinematic social media video frame, crisp lighting, vibrant colors, no text, no watermark",
-                    steps: isPro ? 8 : 4,
-                    ct);
-                keyframeBytes = (cf.Succeeded && cf.ImageBytes is { Length: > 0 })
-                    ? cf.ImageBytes
-                    : ThumbnailLayerPlannerService.RenderProceduralBackground(width, height, "neon", "#4F46E5", "#06B6D4");
-                providerUsed = cf.Succeeded ? "Cena IA + Movimento Cinematográfico" : "Estúdio Local + Movimento";
+                var scenePrompts = new[]
+                {
+                    $"{prompt}, wide establishing cinematic shot, dramatic lighting, vibrant colors, ultra sharp, no text, no watermark",
+                    $"{prompt}, dynamic medium close-up angle, rich depth of field, cinematic lighting, vibrant colors, no text, no watermark",
+                    $"{prompt}, dramatic hero finale angle, golden atmospheric light, bokeh, ultra detailed, no text, no watermark"
+                };
+                var steps = isPro ? 8 : 4;
+                var tasks = scenePrompts.Select(p => _cloudflareAi.GenerateImageAsync(p, steps: steps, ct)).ToArray();
+                var results = await Task.WhenAll(tasks);
+                foreach (var r in results)
+                {
+                    if (r.Succeeded && r.ImageBytes is { Length: > 0 })
+                        scenes.Add(r.ImageBytes);
+                }
+                providerUsed = scenes.Count > 0 ? "Vídeo IA Multi-Cenas Cinematográfico" : "Estúdio Local + Movimento";
             }
-            else
+
+            if (scenes.Count == 0)
             {
-                keyframeBytes = ThumbnailLayerPlannerService.RenderProceduralBackground(width, height, "neon", "#4F46E5", "#06B6D4");
+                scenes.Add(ThumbnailLayerPlannerService.RenderProceduralBackground(width, height, "neon", "#4F46E5", "#06B6D4"));
                 providerUsed = "Estúdio Local + Movimento";
             }
 
-            mp4Bytes = await AnimateKeyframeToMp4Async(keyframeBytes, width, height, dur, ct);
+            mp4Bytes = await AnimateMultiSceneToMp4Async(scenes, width, height, dur, ct);
         }
 
         var actualDur = await ProbeMediaDurationAsync(mp4Bytes, ".mp4", dur, ct);
@@ -433,6 +467,37 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
 
             // Monta múltiplas trilhas de áudio com tempo inicial, corte, volume, velocidade e fade
             var mixLabels = new List<string>();
+
+            // Se o vídeo enviado ou gravado pela câmera possuir áudio próprio e não estiver mudo, preserva no mix final
+            if (videoIdx is not null && !(videoSpec?.Muted ?? false) && videoBytes is { Length: > 0 })
+            {
+                var vExtCheck = Path.GetExtension(videoFileName ?? ".mp4");
+                if (string.IsNullOrWhiteSpace(vExtCheck)) vExtCheck = ".mp4";
+                var vPathCheck = Path.Combine(workDir, $"video{vExtCheck}");
+                if (File.Exists(vPathCheck) && await HasAudioStreamAsync(vPathCheck, ct))
+                {
+                    var vChain = new List<string>();
+                    var vTrimStart = Math.Max(0, videoSpec?.TrimStartSec ?? 0);
+                    var vTrimEnd = (videoSpec?.TrimEndSec ?? 0) > vTrimStart ? videoSpec!.TrimEndSec : 0;
+                    if (vTrimStart > 0 || vTrimEnd > 0)
+                    {
+                        var st = vTrimStart.ToString("0.###", CultureInfo.InvariantCulture);
+                        vChain.Add(vTrimEnd > 0
+                            ? $"atrim=start={st}:end={vTrimEnd.ToString("0.###", CultureInfo.InvariantCulture)}"
+                            : $"atrim=start={st}");
+                        vChain.Add("asetpts=PTS-STARTPTS");
+                    }
+                    var vSpd = Math.Clamp(videoSpec?.Speed ?? 1.0, 0.5, 2.0);
+                    if (Math.Abs(vSpd - 1.0) > 0.02)
+                        vChain.Add($"atempo={vSpd.ToString("0.##", CultureInfo.InvariantCulture)}");
+                    var vVol = Math.Clamp(videoSpec?.Volume ?? 1.0, 0.0, 2.0);
+                    vChain.Add($"volume={vVol.ToString("0.##", CultureInfo.InvariantCulture)}");
+                    vChain.Add("aformat=sample_rates=44100:channel_layouts=stereo");
+                    filterParts.Add($"[{videoIdx}:a]{string.Join(",", vChain)}[vaud]");
+                    mixLabels.Add("[vaud]");
+                }
+            }
+
             for (var i = 0; i < audioTracks.Count; i++)
             {
                 var (bytes, fName, spec) = audioTracks[i];
@@ -625,20 +690,207 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         }
     }
 
-    private async Task<byte[]> AnimateKeyframeToMp4Async(byte[] imageBytes, int width, int height, int durationSec, CancellationToken ct)
+    private async Task<(byte[] Bytes, string ContentType)?> TryGenerateOpenAiTtsAsync(
+        string text, string voiceProfile, double speed, CancellationToken ct)
+    {
+        try
+        {
+            var voice = voiceProfile.Contains("male", StringComparison.OrdinalIgnoreCase) ? "onyx" : "nova";
+            using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/audio/speech");
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _config.OpenAiApiKey);
+            req.Content = new StringContent(
+                JsonSerializer.Serialize(new { model = "tts-1", input = text, voice, speed = Math.Clamp(speed, 0.5, 2.0), response_format = "mp3" }),
+                Encoding.UTF8,
+                "application/json");
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(45));
+            using var res = await _http.SendAsync(req, cts.Token);
+            if (!res.IsSuccessStatusCode) return null;
+            var bytes = await res.Content.ReadAsByteArrayAsync(cts.Token);
+            return bytes.Length > 256 ? (bytes, "audio/mpeg") : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<byte[]?> TryGenerateEdgeNeuralTtsAsync(
+        string text, string voiceProfile, string locale, double speed, CancellationToken ct)
     {
         var workDir = CreateTempWorkDir();
         try
         {
-            var imgPath = Path.Combine(workDir, "keyframe.jpg");
-            var outPath = Path.Combine(workDir, "animated.mp4");
-            await File.WriteAllBytesAsync(imgPath, imageBytes, ct);
+            var loc = (locale ?? "pt-BR").ToLowerInvariant();
+            var isMale = voiceProfile.Contains("male", StringComparison.OrdinalIgnoreCase);
+            var voice = loc.StartsWith("en")
+                ? (isMale ? "en-US-GuyNeural" : "en-US-JennyNeural")
+                : loc.StartsWith("es")
+                    ? (isMale ? "es-MX-JorgeNeural" : "es-MX-DaliaNeural")
+                    : (isMale ? "pt-BR-AntonioNeural" : "pt-BR-FranciscaNeural");
 
-            var frames = durationSec * 30;
-            var filter = $"scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase,crop={width * 2}:{height * 2},zoompan=z='min(zoom+0.0012,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s={width}x{height}:fps=30,format=yuv420p";
-            var ok = await RunFfmpegAsync($"-y -loop 1 -i \"{imgPath}\" -vf \"{filter}\" -t {durationSec} -c:v libx264 -preset veryfast -crf 22 -pix_fmt yuv420p -movflags +faststart \"{outPath}\"", ct);
-            if (!ok || !File.Exists(outPath))
+            var ratePct = (int)Math.Round((Math.Clamp(speed, 0.7, 1.5) - 1.0) * 100);
+            var rateArg = ratePct >= 0 ? $"+{ratePct}%" : $"{ratePct}%";
+
+            var textPath = Path.Combine(workDir, "tts.txt");
+            var rawMp3 = Path.Combine(workDir, "edge_raw.mp3");
+            var normMp3 = Path.Combine(workDir, "edge_norm.mp3");
+            await File.WriteAllTextAsync(textPath, text, Encoding.UTF8, ct);
+
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "edge-tts",
+                ArgumentList = { "--voice", voice, $"--rate={rateArg}", "--file", textPath, "--write-media", rawMp3 },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            if (proc is null) return null;
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(35));
+            var errTask = proc.StandardError.ReadToEndAsync(cts.Token);
+            await proc.WaitForExitAsync(cts.Token);
+            _ = await errTask;
+
+            if (proc.ExitCode != 0 || !File.Exists(rawMp3) || new FileInfo(rawMp3).Length < 256)
+                return null;
+
+            // Normaliza volume para ficar alto, limpo e nítido em celulares e redes sociais
+            var normOk = await RunFfmpegAsync($"-y -i \"{rawMp3}\" -af \"loudnorm=I=-14:TP=-1.5:LRA=11\" -ar 44100 -ac 2 -b:a 160k \"{normMp3}\"", ct);
+            return normOk && File.Exists(normMp3)
+                ? await File.ReadAllBytesAsync(normMp3, ct)
+                : await File.ReadAllBytesAsync(rawMp3, ct);
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            TryDeleteDir(workDir);
+        }
+    }
+
+    private async Task<byte[]> SynthesizeOfflineEspeakMp3Async(
+        string text, string voiceProfile, string locale, double speed, CancellationToken ct)
+    {
+        var workDir = CreateTempWorkDir();
+        try
+        {
+            var loc = (locale ?? "pt-BR").ToLowerInvariant();
+            var isMale = voiceProfile.Contains("male", StringComparison.OrdinalIgnoreCase);
+            var lang = loc.StartsWith("en") ? "en-us" : loc.StartsWith("es") ? "es-419" : "pt-br";
+            var voice = isMale ? $"{lang}+m3" : $"{lang}+f3";
+            var wpm = (int)Math.Round(155 * Math.Clamp(speed, 0.7, 1.5));
+
+            var textPath = Path.Combine(workDir, "espeak.txt");
+            var wavPath = Path.Combine(workDir, "espeak.wav");
+            var mp3Path = Path.Combine(workDir, "espeak.mp3");
+            await File.WriteAllTextAsync(textPath, text, Encoding.UTF8, ct);
+
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "espeak-ng",
+                ArgumentList = { "-v", voice, "-s", wpm.ToString(CultureInfo.InvariantCulture), "-a", "200", "-f", textPath, "-w", wavPath },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            if (proc is not null)
+            {
+                await proc.WaitForExitAsync(ct);
+            }
+
+            if (File.Exists(wavPath) && new FileInfo(wavPath).Length > 256)
+            {
+                var ok = await RunFfmpegAsync($"-y -i \"{wavPath}\" -af \"loudnorm=I=-14:TP=-1.5:LRA=11\" -ar 44100 -ac 2 -b:a 160k \"{mp3Path}\"", ct);
+                if (ok && File.Exists(mp3Path))
+                    return await File.ReadAllBytesAsync(mp3Path, ct);
+            }
+
+            throw new InvalidOperationException("Não foi possível sintetizar a narração neste momento.");
+        }
+        finally
+        {
+            TryDeleteDir(workDir);
+        }
+    }
+
+    private async Task<byte[]> AnimateMultiSceneToMp4Async(IReadOnlyList<byte[]> sceneImages, int width, int height, int durationSec, CancellationToken ct)
+    {
+        var workDir = CreateTempWorkDir();
+        try
+        {
+            var outPath = Path.Combine(workDir, "animated_multi.mp4");
+            var clipPaths = new List<string>();
+            var count = Math.Max(1, sceneImages.Count);
+            var xfadeDur = count > 1 ? 0.5 : 0.0;
+            // Cada clipe precisa compensar a sobreposição do xfade para manter a duração total exata
+            var clipDur = Math.Max(2.0, (durationSec + xfadeDur * (count - 1)) / count);
+            var framesPerClip = Math.Max(30, (int)Math.Ceiling(clipDur * 30));
+
+            for (var i = 0; i < count; i++)
+            {
+                var imgPath = Path.Combine(workDir, $"scene_{i}.jpg");
+                var clipPath = Path.Combine(workDir, $"clip_{i}.mp4");
+                await File.WriteAllBytesAsync(imgPath, sceneImages[i], ct);
+
+                // Movimentos cinematográficos distintos por cena (Zoom In + Pan Dir, Pan Esq + Zoom Out, Hero Zoom)
+                var zoomExpr = (i % 3) switch
+                {
+                    0 => $"zoompan=z='min(1.0+0.28*on/{framesPerClip},1.28)':x='(iw-iw/zoom)*on/{framesPerClip}':y='(ih-ih/zoom)/2':d={framesPerClip}:s={width}x{height}:fps=30",
+                    1 => $"zoompan=z='max(1.26-0.24*on/{framesPerClip},1.02)':x='(iw-iw/zoom)*(1-on/{framesPerClip})':y='(ih-ih/zoom)/2':d={framesPerClip}:s={width}x{height}:fps=30",
+                    _ => $"zoompan=z='min(1.02+0.30*on/{framesPerClip},1.32)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={framesPerClip}:s={width}x{height}:fps=30"
+                };
+
+                var clipDurStr = clipDur.ToString("0.###", CultureInfo.InvariantCulture);
+                var filter = $"scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase,crop={width * 2}:{height * 2},{zoomExpr},format=yuv420p";
+                var ok = await RunFfmpegAsync($"-y -loop 1 -i \"{imgPath}\" -vf \"{filter}\" -t {clipDurStr} -c:v libx264 -preset veryfast -crf 22 -pix_fmt yuv420p \"{clipPath}\"", ct);
+                if (ok && File.Exists(clipPath))
+                    clipPaths.Add(clipPath);
+            }
+
+            if (clipPaths.Count == 0)
                 throw new InvalidOperationException("Falha ao animar vídeo curto.");
+
+            var totalDurStr = durationSec.ToString(CultureInfo.InvariantCulture);
+            if (clipPaths.Count == 1)
+            {
+                var okSingle = await RunFfmpegAsync(
+                    $"-y -i \"{clipPaths[0]}\" -f lavfi -t {totalDurStr} -i anullsrc=channel_layout=stereo:sample_rate=44100 -map 0:v -map 1:a -c:v copy -c:a aac -b:a 128k -t {totalDurStr} -movflags +faststart \"{outPath}\"",
+                    ct);
+                if (!okSingle || !File.Exists(outPath))
+                    throw new InvalidOperationException("Falha ao finalizar vídeo curto.");
+                return await File.ReadAllBytesAsync(outPath, ct);
+            }
+
+            // Junta as cenas com transições cinematográficas xfade (fade / smoothleft) + trilha AAC compatível
+            var inputsSb = new StringBuilder();
+            for (var i = 0; i < clipPaths.Count; i++)
+                inputsSb.Append($"-i \"{clipPaths[i]}\" ");
+            inputsSb.Append($"-f lavfi -t {totalDurStr} -i anullsrc=channel_layout=stereo:sample_rate=44100 ");
+            var silentIdx = clipPaths.Count;
+
+            var xfFilters = new List<string>();
+            var prevLabel = "[0:v]";
+            for (var i = 1; i < clipPaths.Count; i++)
+            {
+                var offset = Math.Max(0.5, i * (clipDur - xfadeDur));
+                var trans = i % 2 == 1 ? "fade" : "smoothleft";
+                var outLabel = i == clipPaths.Count - 1 ? "[vfinal]" : $"[vx{i}]";
+                xfFilters.Add($"{prevLabel}[{i}:v]xfade=transition={trans}:duration={xfadeDur.ToString("0.##", CultureInfo.InvariantCulture)}:offset={offset.ToString("0.###", CultureInfo.InvariantCulture)}{outLabel}");
+                prevLabel = outLabel;
+            }
+
+            var filterComplex = string.Join(";", xfFilters);
+            var okMulti = await RunFfmpegAsync(
+                $"-y {inputsSb}-filter_complex \"{filterComplex}\" -map \"[vfinal]\" -map {silentIdx}:a -c:v libx264 -preset veryfast -crf 22 -pix_fmt yuv420p -c:a aac -b:a 128k -t {totalDurStr} -movflags +faststart \"{outPath}\"",
+                ct);
+            if (!okMulti || !File.Exists(outPath))
+                throw new InvalidOperationException("Falha ao combinar cenas do vídeo curto.");
 
             return await File.ReadAllBytesAsync(outPath, ct);
         }
@@ -648,22 +900,27 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         }
     }
 
-    private async Task<byte[]> SynthesizeLocalVoiceStubMp3Async(double durationSec, string voiceProfile, CancellationToken ct)
+    private static async Task<bool> HasAudioStreamAsync(string filePath, CancellationToken ct)
     {
-        var workDir = CreateTempWorkDir();
         try
         {
-            var outPath = Path.Combine(workDir, "voice_stub.mp3");
-            var freq = voiceProfile.Contains("male", StringComparison.OrdinalIgnoreCase) ? "165" : "245";
-            var durStr = durationSec.ToString("0.##", CultureInfo.InvariantCulture);
-            var ok = await RunFfmpegAsync($"-y -f lavfi -i \"aevalsrc=0.14*sin(2*PI*{freq}*t)*abs(sin(PI*3.2*t))|0.14*sin(2*PI*{freq}*t)*abs(sin(PI*3.2*t)):s=44100:d={durStr}\" -af \"afade=t=in:st=0:d=0.25,afade=t=out:st={Math.Max(0.2, durationSec - 0.3).ToString("0.##", CultureInfo.InvariantCulture)}:d=0.25\" -b:a 128k \"{outPath}\"", ct);
-            if (!ok || !File.Exists(outPath))
-                throw new InvalidOperationException("Falha ao gerar prévia de áudio.");
-            return await File.ReadAllBytesAsync(outPath, ct);
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "ffprobe",
+                Arguments = $"-v error -select_streams a -show_entries stream=codec_type -of csv=p=0 \"{filePath}\"",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            if (proc is null) return false;
+            var output = await proc.StandardOutput.ReadToEndAsync(ct);
+            await proc.WaitForExitAsync(ct);
+            return !string.IsNullOrWhiteSpace(output);
         }
-        finally
+        catch
         {
-            TryDeleteDir(workDir);
+            return false;
         }
     }
 
