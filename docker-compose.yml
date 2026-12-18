@@ -128,13 +128,14 @@ services:
       Redis__Port: "6379"
       Redis__Password: ${REDIS_PASSWORD}
       Redis__DefaultTtlMinutes: "15"
-      RabbitMq__HostName: rabbitmq
+      RabbitMq__Host: rabbitmq
       RabbitMq__Port: "5672"
-      RabbitMq__UserName: ${RABBITMQ_USER}
+      RabbitMq__Username: ${RABBITMQ_USER}
       RabbitMq__Password: ${RABBITMQ_PASSWORD}
       RabbitMq__QueueName: myimgtools.jobs.priority
       RabbitMq__MaxPriority: "10"
-      RabbitMq__WorkerConcurrency: "3"
+      RabbitMq__MaxConcurrency: "3"
+      RabbitMq__Enabled: "true"
       Gateway__PresetsCatalogBaseUrl: http://presetscatalogapi:8081
       Gateway__MediaProcessorBaseUrl: http://mediaprocessorapi:8082
       Gateway__AiImageStudioBaseUrl: http://aiimagestudioapi:8083
