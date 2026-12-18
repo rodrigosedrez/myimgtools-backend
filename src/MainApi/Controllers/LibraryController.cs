@@ -293,6 +293,47 @@ public sealed class LibraryController : ControllerBase
         return File(file.Value.Bytes, file.Value.ContentType, enableRangeProcessing: true);
     }
 
+    // Gera URL assinada (SigV4) para download direto do Cloudflare R2 sem trafegar bytes pelo backend
+    [HttpGet("{id:guid}/download-url")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetDirectDownloadUrl(Guid id, CancellationToken cancellationToken = default)
+    {
+        var user = await ResolveAuthenticatedUserAsync(cancellationToken);
+        if (user is null)
+            return Unauthorized();
+
+        var item = await _libraryRepository.GetByIdForUserAsync(id, user.Id, cancellationToken);
+        if (item is null || !VerifyOwnershipIntegrity(item, user.Id))
+            return NotFound(new { message = "Item não encontrado na sua biblioteca." });
+
+        var fileName = string.IsNullOrWhiteSpace(item.AssetFileName)
+            ? Path.GetFileName(item.AssetStorageKey)
+            : item.AssetFileName;
+
+        var presignedUrl = _objectStorage?.GetPresignedDownloadUrl(
+            item.AssetStorageKey,
+            fileName,
+            TimeSpan.FromMinutes(10));
+
+        if (!string.IsNullOrWhiteSpace(presignedUrl))
+        {
+            return Ok(new
+            {
+                downloadUrl = presignedUrl,
+                isDirectCloudflare = true,
+                fileName
+            });
+        }
+
+        return Ok(new
+        {
+            downloadUrl = (string?)null,
+            isDirectCloudflare = false,
+            fileName
+        });
+    }
+
     // Gera um ticket assinado (HMAC-SHA256, 10 min) para streaming eficiente de prévia em baixa qualidade
     [HttpGet("{id:guid}/stream-ticket")]
     [ProducesResponseType(StatusCodes.Status200OK)]

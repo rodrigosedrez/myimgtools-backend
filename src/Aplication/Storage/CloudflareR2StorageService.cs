@@ -21,6 +21,11 @@ public interface IObjectStorageService
     Task<(byte[] Bytes, string ContentType)?> ReadAsync(
         string storageKey,
         CancellationToken cancellationToken = default);
+
+    string? GetPresignedDownloadUrl(
+        string storageKey,
+        string? downloadFileName = null,
+        TimeSpan? expiresIn = null);
 }
 
 public sealed class CloudflareR2StorageService : IObjectStorageService
@@ -101,6 +106,78 @@ public sealed class CloudflareR2StorageService : IObjectStorageService
 
         var bytes = await File.ReadAllBytesAsync(combined, cancellationToken);
         return (bytes, GuessContentType(storageKey));
+    }
+
+    public string? GetPresignedDownloadUrl(
+        string storageKey,
+        string? downloadFileName = null,
+        TimeSpan? expiresIn = null)
+    {
+        if (!_options.IsR2Configured || string.IsNullOrWhiteSpace(storageKey))
+            return null;
+
+        var utcNow = DateTime.UtcNow;
+        var baseUri = new Uri(_options.ServiceUrl.TrimEnd('/'));
+        var encodedSegments = storageKey.Split('/', StringSplitOptions.RemoveEmptyEntries)
+            .Select(Uri.EscapeDataString);
+        var canonicalUri = $"/{Uri.EscapeDataString(_options.BucketName)}/{string.Join('/', encodedSegments)}";
+
+        var amzDate = utcNow.ToString("yyyyMMddTHHmmssZ");
+        var dateStamp = utcNow.ToString("yyyyMMdd");
+        var region = string.IsNullOrWhiteSpace(_options.Region) ? "auto" : _options.Region.Trim();
+        var host = baseUri.Authority;
+        var expiresSeconds = Math.Clamp((int)(expiresIn ?? TimeSpan.FromMinutes(10)).TotalSeconds, 60, 3600);
+        var credentialScope = $"{dateStamp}/{region}/s3/aws4_request";
+
+        var queryParams = new List<(string Key, string Value)>
+        {
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+            ("X-Amz-Credential", $"{_options.AccessKeyId}/{credentialScope}"),
+            ("X-Amz-Date", amzDate),
+            ("X-Amz-Expires", expiresSeconds.ToString()),
+            ("X-Amz-SignedHeaders", "host")
+        };
+
+        if (!string.IsNullOrWhiteSpace(downloadFileName))
+        {
+            var safeName = Path.GetFileName(downloadFileName)
+                .Replace("\"", string.Empty)
+                .Replace("\r", string.Empty)
+                .Replace("\n", string.Empty);
+            if (!string.IsNullOrWhiteSpace(safeName))
+            {
+                queryParams.Add(("response-content-disposition", $"attachment; filename=\"{safeName}\""));
+            }
+        }
+
+        var canonicalQueryString = string.Join('&', queryParams
+            .Select(p => (Key: Uri.EscapeDataString(p.Key), Value: Uri.EscapeDataString(p.Value)))
+            .OrderBy(p => p.Key, StringComparer.Ordinal)
+            .ThenBy(p => p.Value, StringComparer.Ordinal)
+            .Select(p => $"{p.Key}={p.Value}"));
+
+        var canonicalHeaders = $"host:{host}\n";
+        const string signedHeaders = "host";
+        const string payloadHash = "UNSIGNED-PAYLOAD";
+
+        var canonicalRequest = string.Join('\n',
+            "GET",
+            canonicalUri,
+            canonicalQueryString,
+            canonicalHeaders,
+            signedHeaders,
+            payloadHash);
+
+        var stringToSign = string.Join('\n',
+            "AWS4-HMAC-SHA256",
+            amzDate,
+            credentialScope,
+            ToHex(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalRequest))));
+
+        var signingKey = DeriveSigningKey(_options.SecretAccessKey, dateStamp, region, "s3");
+        var signature = ToHex(HmacSha256(signingKey, stringToSign));
+
+        return $"{baseUri.Scheme}://{host}{canonicalUri}?{canonicalQueryString}&X-Amz-Signature={signature}";
     }
 
     private async Task PutObjectToR2Async(string key, byte[] payload, string contentType, CancellationToken ct)
@@ -199,6 +276,13 @@ public sealed class CloudflareR2StorageService : IObjectStorageService
         ".webp" => "image/webp",
         ".avif" => "image/avif",
         ".zip" => "application/zip",
+        ".mp3" => "audio/mpeg",
+        ".wav" => "audio/wav",
+        ".ogg" => "audio/ogg",
+        ".m4a" => "audio/mp4",
+        ".mp4" => "video/mp4",
+        ".webm" => "video/webm",
+        ".mov" => "video/quicktime",
         _ => "application/octet-stream"
     };
 }

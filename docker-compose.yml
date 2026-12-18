@@ -139,6 +139,12 @@ services:
       Gateway__MediaProcessorBaseUrl: http://mediaprocessorapi:8082
       Gateway__AiImageStudioBaseUrl: http://aiimagestudioapi:8083
       Gateway__ImageConverterBaseUrl: http://imageconverterapi:8084
+      CloudflareR2__AccountId: ${R2_ACCOUNT_ID}
+      CloudflareR2__ServiceUrl: ${R2_SERVICE_URL}
+      CloudflareR2__BucketName: ${R2_BUCKET_NAME}
+      CloudflareR2__AccessKeyId: ${R2_ACCESS_KEY_ID:-}
+      CloudflareR2__SecretAccessKey: ${R2_SECRET_ACCESS_KEY:-}
+      CloudflareR2__LocalFallbackPath: /app/storage
       OAuth2__Issuer: ${OAUTH2_ISSUER}
       OAuth2__Audience: ${OAUTH2_AUDIENCE}
       OAuth2__SecretKey: ${OAUTH2_SECRET_KEY}
