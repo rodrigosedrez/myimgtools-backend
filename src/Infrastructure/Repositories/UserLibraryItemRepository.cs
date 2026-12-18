@@ -86,4 +86,47 @@ public class UserLibraryItemRepository : RepositoryBase<UserLibraryItem>, IUserL
         await Context.SaveChangesAsync(cancellationToken);
         return toRemove.Count;
     }
+
+    public async Task<int> TransferOwnershipAsync(
+        Guid fromUserId,
+        Guid toUserId,
+        Func<UserLibraryItem, (string OwnerHash, string ContentHash)> hashFactory,
+        bool removeExpiration,
+        CancellationToken cancellationToken = default)
+    {
+        if (fromUserId == Guid.Empty || toUserId == Guid.Empty || fromUserId == toUserId)
+            return 0;
+
+        var sourceItems = await Context.UserLibraryItems
+            .Where(x => x.UserAccountId == fromUserId)
+            .ToListAsync(cancellationToken);
+
+        if (sourceItems.Count == 0)
+            return 0;
+
+        var existingTargetHashes = await Context.UserLibraryItems
+            .AsNoTracking()
+            .Where(x => x.UserAccountId == toUserId)
+            .Select(x => x.ContentHash)
+            .ToHashSetAsync(StringComparer.OrdinalIgnoreCase, cancellationToken);
+
+        var transferred = 0;
+        foreach (var item in sourceItems)
+        {
+            var (newOwnerHash, newContentHash) = hashFactory(item);
+            if (!string.IsNullOrWhiteSpace(newContentHash) && existingTargetHashes.Contains(newContentHash))
+            {
+                Context.UserLibraryItems.Remove(item);
+                continue;
+            }
+
+            item.ReassignOwner(toUserId, newOwnerHash, newContentHash, removeExpiration);
+            if (!string.IsNullOrWhiteSpace(newContentHash))
+                existingTargetHashes.Add(newContentHash);
+            transferred++;
+        }
+
+        await Context.SaveChangesAsync(cancellationToken);
+        return transferred;
+    }
 }

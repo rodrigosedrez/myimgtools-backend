@@ -15,6 +15,7 @@ public class UserAccountRepository : RepositoryBase<UserAccount>, IUserAccountRe
     {
         var normalized = username.Trim().ToLowerInvariant();
         return await DbSet.AsNoTracking()
+            .OrderByDescending(u => u.IsActive)
             .FirstOrDefaultAsync(u => u.Username.ToLower() == normalized, cancellationToken);
     }
 
@@ -22,6 +23,7 @@ public class UserAccountRepository : RepositoryBase<UserAccount>, IUserAccountRe
     {
         var normalized = email.Trim().ToLowerInvariant();
         return await DbSet.AsNoTracking()
+            .OrderByDescending(u => u.IsActive)
             .FirstOrDefaultAsync(u => u.Email.ToLower() == normalized, cancellationToken);
     }
 
@@ -31,12 +33,16 @@ public class UserAccountRepository : RepositoryBase<UserAccount>, IUserAccountRe
         var prov = provider.Trim().ToLowerInvariant();
         return prov switch
         {
-            "google" => await DbSet.AsNoTracking().FirstOrDefaultAsync(
-                u => (u.GoogleEmail != null && u.GoogleEmail.ToLower() == normalized) || u.Email.ToLower() == normalized,
-                cancellationToken),
-            "facebook" => await DbSet.AsNoTracking().FirstOrDefaultAsync(
-                u => (u.FacebookEmail != null && u.FacebookEmail.ToLower() == normalized) || u.Email.ToLower() == normalized,
-                cancellationToken),
+            "google" => await DbSet.AsNoTracking()
+                .Where(u => u.IsActive)
+                .FirstOrDefaultAsync(
+                    u => (u.GoogleEmail != null && u.GoogleEmail.ToLower() == normalized) || u.Email.ToLower() == normalized,
+                    cancellationToken),
+            "facebook" => await DbSet.AsNoTracking()
+                .Where(u => u.IsActive)
+                .FirstOrDefaultAsync(
+                    u => (u.FacebookEmail != null && u.FacebookEmail.ToLower() == normalized) || u.Email.ToLower() == normalized,
+                    cancellationToken),
             _ => null
         };
     }

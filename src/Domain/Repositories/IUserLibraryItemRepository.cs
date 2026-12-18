@@ -28,4 +28,11 @@ public interface IUserLibraryItemRepository : IRepository<UserLibraryItem>
         Guid userAccountId,
         int maxAllowedItems,
         CancellationToken cancellationToken = default);
+
+    Task<int> TransferOwnershipAsync(
+        Guid fromUserId,
+        Guid toUserId,
+        Func<UserLibraryItem, (string OwnerHash, string ContentHash)> hashFactory,
+        bool removeExpiration,
+        CancellationToken cancellationToken = default);
 }

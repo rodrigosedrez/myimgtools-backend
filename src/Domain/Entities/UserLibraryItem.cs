@@ -78,5 +78,18 @@ public class UserLibraryItem : EntityBase
         ContentHash = contentHash?.Trim() ?? string.Empty;
     }
 
+    public void ReassignOwner(Guid newUserAccountId, string newOwnerHash, string newContentHash, bool removeExpiration)
+    {
+        if (newUserAccountId == Guid.Empty)
+            throw new ArgumentException("Novo UserAccountId inválido.", nameof(newUserAccountId));
+
+        UserAccountId = newUserAccountId;
+        OwnerHash = newOwnerHash?.Trim() ?? string.Empty;
+        ContentHash = newContentHash?.Trim() ?? string.Empty;
+        if (removeExpiration)
+            ExpiresAtUtc = null;
+        MarkAsUpdated();
+    }
+
     public bool IsExpired(DateTime utcNow) => ExpiresAtUtc.HasValue && ExpiresAtUtc.Value <= utcNow;
 }

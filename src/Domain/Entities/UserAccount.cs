@@ -195,4 +195,20 @@ public class UserAccount : EntityBase
         IsActive = isActive;
         MarkAsUpdated();
     }
+
+    public void MarkAsMergedInto(Guid primaryUserId)
+    {
+        if (IsAdmin)
+            throw new InvalidOperationException("Não é permitido encerrar uma conta Administradora via mesclagem.");
+
+        if (primaryUserId == Guid.Empty || primaryUserId == Id)
+            throw new ArgumentException("Conta principal inválida para mesclagem.", nameof(primaryUserId));
+
+        GoogleEmail = null;
+        FacebookEmail = null;
+        IsActive = false;
+        Username = $"merged_{Id:N}";
+        Email = $"merged_{Id:N}@archived.local";
+        MarkAsUpdated();
+    }
 }

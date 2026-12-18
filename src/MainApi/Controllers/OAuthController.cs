@@ -1,5 +1,7 @@
 using System.Net.Http.Headers;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Domain.Entities;
 using Domain.Enums;
@@ -25,6 +27,7 @@ public class OAuthController : ControllerBase
     private readonly IConfiguration? _configuration;
     private readonly IHostEnvironment? _environment;
     private readonly IHttpClientFactory? _httpClientFactory;
+    private readonly IUserLibraryItemRepository? _libraryRepository;
 
     public OAuthController(
         IOAuthTokenService tokenService,
@@ -33,7 +36,8 @@ public class OAuthController : ControllerBase
         IOptions<OAuth2Options>? oauthOptions = null,
         IConfiguration? configuration = null,
         IHostEnvironment? environment = null,
-        IHttpClientFactory? httpClientFactory = null)
+        IHttpClientFactory? httpClientFactory = null,
+        IUserLibraryItemRepository? libraryRepository = null)
     {
         _tokenService = tokenService;
         _userRepository = userRepository;
@@ -42,11 +46,14 @@ public class OAuthController : ControllerBase
         _configuration = configuration;
         _environment = environment;
         _httpClientFactory = httpClientFactory;
+        _libraryRepository = libraryRepository;
     }
 
     public sealed record DirectLoginRequest(string Identifier, string Password);
     public sealed record DevSocialLoginRequest(string Provider, string Email, string? DisplayName = null);
     public sealed record SocialCallbackRequest(string Provider, string Code, string? RedirectUri = null);
+    public sealed record ConfirmAccountMergeRequest(string MergeToken, Guid PrimaryAccountId);
+    private sealed record PendingMergePayload(Guid CurrentUserId, Guid OtherUserId, string Provider, string SocialEmail, long ExpiresAtUnix);
 
     [HttpPost("token")]
     [AllowAnonymous]
@@ -238,19 +245,7 @@ public class OAuthController : ControllerBase
         if (errorResult is not null)
             return errorResult;
 
-        currentUser.LinkSocialAccount(provider, email!);
-        await _userRepository.UpdateAsync(currentUser, cancellationToken);
-
-        return Ok(new
-        {
-            message = $"Conta {provider.ToUpperInvariant()} ({email}) vinculada com sucesso ao seu perfil!",
-            provider,
-            linkedEmail = email,
-            googleConnected = !string.IsNullOrWhiteSpace(currentUser.GoogleEmail),
-            googleEmail = currentUser.GoogleEmail,
-            facebookConnected = !string.IsNullOrWhiteSpace(currentUser.FacebookEmail),
-            facebookEmail = currentUser.FacebookEmail
-        });
+        return await LinkOrMergeSocialAccountAsync(currentUser, provider, email!, cancellationToken);
     }
 
     // Vínculo social em modo Development (para testes locais quando um provedor ainda não está em live OAuth)
@@ -283,19 +278,321 @@ public class OAuthController : ControllerBase
         if (string.IsNullOrWhiteSpace(request.Email) || !request.Email.Contains('@'))
             return BadRequest(new { message = "Informe um e-mail válido." });
 
-        currentUser.LinkSocialAccount(provider, request.Email.Trim().ToLowerInvariant());
-        await _userRepository.UpdateAsync(currentUser, cancellationToken);
+        return await LinkOrMergeSocialAccountAsync(currentUser, provider, request.Email, cancellationToken);
+    }
+
+    // Confirmação explícita quando duas contas com assinatura recorrente ativa são detectadas na mesclagem
+    [HttpPost("social/merge/confirm")]
+    [Authorize]
+    [Consumes("application/json")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> ConfirmSocialAccountMerge(
+        [FromBody] ConfirmAccountMergeRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (_userRepository is null)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "Repositório de usuários indisponível." });
+
+        var username = User.FindFirstValue(ClaimTypes.Name);
+        if (string.IsNullOrWhiteSpace(username))
+            return Unauthorized(new { message = "Usuário não autenticado." });
+
+        var currentUser = await _userRepository.GetByUsernameAsync(username, cancellationToken);
+        if (currentUser is null)
+            return NotFound(new { message = "Usuário não encontrado." });
+
+        var payload = VerifyMergeToken(request.MergeToken);
+        if (payload is null)
+            return BadRequest(new { message = "Solicitação de mesclagem inválida ou expirada. Clique em conectar novamente." });
+
+        if (payload.CurrentUserId != currentUser.Id)
+            return Forbid();
+
+        if (request.PrimaryAccountId != payload.CurrentUserId && request.PrimaryAccountId != payload.OtherUserId)
+            return BadRequest(new { message = "Conta principal escolhida não corresponde às contas da mesclagem." });
+
+        var otherUser = await _userRepository.GetByIdAsync(payload.OtherUserId, cancellationToken);
+        if (otherUser is null || !otherUser.IsActive)
+            return BadRequest(new { message = "A outra conta não está mais ativa para mesclagem." });
+
+        var primary = request.PrimaryAccountId == currentUser.Id ? currentUser : otherUser;
+        var secondary = primary.Id == currentUser.Id ? otherUser : currentUser;
+
+        if (secondary.IsAdmin)
+            return BadRequest(new { message = "Não é possível encerrar uma conta Administradora na mesclagem." });
+
+        return await ExecuteAccountMergeAsync(primary, secondary, payload.Provider, payload.SocialEmail, currentUser.Id, cancellationToken);
+    }
+
+    private async Task<IActionResult> LinkOrMergeSocialAccountAsync(
+        UserAccount currentUser,
+        string provider,
+        string rawSocialEmail,
+        CancellationToken cancellationToken)
+    {
+        var socialEmail = rawSocialEmail.Trim().ToLowerInvariant();
+        var otherUser = await _userRepository!.GetBySocialEmailAsync(provider, socialEmail, cancellationToken)
+            ?? await _userRepository.GetByEmailAsync(socialEmail, cancellationToken);
+
+        if (otherUser is not null && (!otherUser.IsActive || otherUser.Id == currentUser.Id))
+            otherUser = null;
+
+        // Nenhuma outra conta usa esse e-mail/provedor: apenas vincula normalmente
+        if (otherUser is null)
+        {
+            currentUser.LinkSocialAccount(provider, socialEmail);
+            await _userRepository.UpdateAsync(currentUser, cancellationToken);
+
+            return Ok(new
+            {
+                merged = false,
+                requiresMergeChoice = false,
+                message = $"Conta {provider.ToUpperInvariant()} ({socialEmail}) vinculada com sucesso ao seu perfil!",
+                provider,
+                linkedEmail = socialEmail,
+                googleConnected = !string.IsNullOrWhiteSpace(currentUser.GoogleEmail),
+                googleEmail = currentUser.GoogleEmail,
+                facebookConnected = !string.IsNullOrWhiteSpace(currentUser.FacebookEmail),
+                facebookEmail = currentUser.FacebookEmail
+            });
+        }
+
+        // Regra Admin: conta Administradora sempre prevalece como principal
+        if (currentUser.IsAdmin && otherUser.IsAdmin)
+            return BadRequest(new { message = "Não é possível mesclar duas contas Administradoras." });
+
+        if (currentUser.IsAdmin)
+            return await ExecuteAccountMergeAsync(currentUser, otherUser, provider, socialEmail, currentUser.Id, cancellationToken);
+
+        if (otherUser.IsAdmin)
+            return await ExecuteAccountMergeAsync(otherUser, currentUser, provider, socialEmail, currentUser.Id, cancellationToken);
+
+        var currentHasSubscription = currentUser.PlanTier == UserPlanTier.Paid;
+        var otherHasSubscription = otherUser.PlanTier == UserPlanTier.Paid;
+
+        // Duas contas com assinatura recorrente ativa: solicita escolha explícita do usuário
+        if (currentHasSubscription && otherHasSubscription)
+        {
+            var mergeToken = CreateMergeToken(new PendingMergePayload(
+                CurrentUserId: currentUser.Id,
+                OtherUserId: otherUser.Id,
+                Provider: provider,
+                SocialEmail: socialEmail,
+                ExpiresAtUnix: DateTimeOffset.UtcNow.AddMinutes(15).ToUnixTimeSeconds()));
+
+            return Ok(new
+            {
+                merged = false,
+                requiresMergeChoice = true,
+                mergeToken,
+                provider,
+                linkedEmail = socialEmail,
+                message = "Encontramos duas contas com assinatura ativa. Escolha qual conta permanecerá como principal para manter a assinatura recorrente; os créditos restantes e itens da biblioteca da conta encerrada serão transferidos automaticamente para a conta escolhida.",
+                currentAccount = BuildMergeSummary(currentUser),
+                otherAccount = BuildMergeSummary(otherUser)
+            });
+        }
+
+        // Apenas uma conta é pagante (assinatura): a conta pagante sempre prevalece automaticamente
+        if (otherHasSubscription && !currentHasSubscription)
+            return await ExecuteAccountMergeAsync(otherUser, currentUser, provider, socialEmail, currentUser.Id, cancellationToken);
+
+        // Conta atual é pagante OU ambas são Free (com ou sem créditos avulsos): mantém a atual e soma créditos + biblioteca
+        return await ExecuteAccountMergeAsync(currentUser, otherUser, provider, socialEmail, currentUser.Id, cancellationToken);
+    }
+
+    private async Task<IActionResult> ExecuteAccountMergeAsync(
+        UserAccount primary,
+        UserAccount secondary,
+        string provider,
+        string socialEmail,
+        Guid authenticatedUserId,
+        CancellationToken cancellationToken)
+    {
+        var secondaryOriginalUsername = secondary.Username;
+        var secondaryOriginalEmail = secondary.Email;
+
+        // 1. Consolida todos os vínculos sociais na conta principal
+        if (!string.IsNullOrWhiteSpace(secondary.GoogleEmail) && string.IsNullOrWhiteSpace(primary.GoogleEmail))
+            primary.LinkSocialAccount("google", secondary.GoogleEmail);
+        if (!string.IsNullOrWhiteSpace(secondary.FacebookEmail) && string.IsNullOrWhiteSpace(primary.FacebookEmail))
+            primary.LinkSocialAccount("facebook", secondary.FacebookEmail);
+
+        primary.LinkSocialAccount(provider, socialEmail);
+
+        // Garante preservação do plano pagante na conta principal
+        if (secondary.PlanTier == UserPlanTier.Paid && primary.PlanTier != UserPlanTier.Paid)
+            primary.UpdatePlanTier(UserPlanTier.Paid);
+
+        // 2. Transfere todos os créditos restantes da conta encerrada para a conta principal (mantendo o ledger íntegro)
+        var creditsTransferred = secondary.CreditBalance;
+        CreditTransaction? debitTx = null;
+        CreditTransaction? creditTx = null;
+        if (creditsTransferred > 0)
+        {
+            debitTx = secondary.ConsumeCredits(
+                creditsTransferred,
+                $"Transferência de créditos por mesclagem para a conta {primary.Username}");
+            creditTx = primary.AddCredits(
+                creditsTransferred,
+                CreditTransactionType.AdminAdjustment,
+                $"Créditos transferidos da conta mesclada ({secondaryOriginalUsername} / {secondaryOriginalEmail})");
+        }
+
+        // 3. Encerra e arquiva a conta secundária (libera índices únicos de e-mail/username/social)
+        secondary.MarkAsMergedInto(primary.Id);
+
+        await _userRepository!.UpdateAsync(secondary, cancellationToken);
+        await _userRepository.UpdateAsync(primary, cancellationToken);
+
+        if (_creditTransactionRepository is not null)
+        {
+            if (debitTx is not null)
+                await _creditTransactionRepository.AddAsync(debitTx, cancellationToken);
+            if (creditTx is not null)
+                await _creditTransactionRepository.AddAsync(creditTx, cancellationToken);
+        }
+
+        // 4. Transfere todos os itens da Biblioteca da conta encerrada para a conta principal (recalculando OwnerHash/ContentHash)
+        var libraryTransferred = 0;
+        if (_libraryRepository is not null)
+        {
+            var libSecret = _configuration?["OAuth2:SecretKey"] ?? "MyImgTools.Library.Integrity.Key";
+            libraryTransferred = await _libraryRepository.TransferOwnershipAsync(
+                secondary.Id,
+                primary.Id,
+                item => (
+                    ComputeLibraryOwnerHash(libSecret, primary.Id, item.AssetStorageKey, item.ThumbnailStorageKey),
+                    ComputeLibraryContentHash(primary.Id, item.AssetStorageKey)),
+                removeExpiration: primary.PlanTier == UserPlanTier.Paid,
+                cancellationToken);
+        }
+
+        // 5. Emite novo JWT atualizado para a conta principal (essencial se a sessão migrou de Free -> Paid ou outra conta escolhida)
+        var freshToken = await IssueFreshTokenForUserAsync(primary, cancellationToken);
+        var switchedSession = primary.Id != authenticatedUserId;
+
+        var msg = creditsTransferred > 0
+            ? $"Contas mescladas com sucesso! A conta '{primary.Username}' ({primary.PlanTier}) foi mantida como principal com +{creditsTransferred} créditos transferidos (saldo total: {primary.CreditBalance} créditos)."
+            : $"Contas mescladas com sucesso! A conta '{primary.Username}' ({primary.PlanTier}) foi mantida como principal.";
 
         return Ok(new
         {
-            message = $"Conta {provider.ToUpperInvariant()} vinculada ao seu perfil!",
+            merged = true,
+            requiresMergeChoice = false,
+            message = msg,
             provider,
-            linkedEmail = request.Email.Trim().ToLowerInvariant(),
-            googleConnected = !string.IsNullOrWhiteSpace(currentUser.GoogleEmail),
-            googleEmail = currentUser.GoogleEmail,
-            facebookConnected = !string.IsNullOrWhiteSpace(currentUser.FacebookEmail),
-            facebookEmail = currentUser.FacebookEmail
+            linkedEmail = socialEmail,
+            primaryAccountId = primary.Id,
+            primaryUsername = primary.Username,
+            primaryEmail = primary.Email,
+            primaryPlanTier = primary.PlanTier.ToString(),
+            newCreditBalance = primary.CreditBalance,
+            creditsTransferred,
+            libraryItemsTransferred = libraryTransferred,
+            closedAccountEmail = secondaryOriginalEmail,
+            switchedSession,
+            access_token = freshToken?.AccessToken,
+            googleConnected = !string.IsNullOrWhiteSpace(primary.GoogleEmail),
+            googleEmail = primary.GoogleEmail,
+            facebookConnected = !string.IsNullOrWhiteSpace(primary.FacebookEmail),
+            facebookEmail = primary.FacebookEmail
         });
+    }
+
+    private static object BuildMergeSummary(UserAccount user) => new
+    {
+        id = user.Id,
+        username = user.Username,
+        email = user.Email,
+        planTier = user.PlanTier.ToString(),
+        creditBalance = user.CreditBalance,
+        googleEmail = user.GoogleEmail,
+        facebookEmail = user.FacebookEmail,
+        hasRecurringSubscription = user.PlanTier == UserPlanTier.Paid
+    };
+
+    private string CreateMergeToken(PendingMergePayload payload)
+    {
+        var json = JsonSerializer.Serialize(payload);
+        var b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(json));
+        var sig = ComputeMergeHmac(b64);
+        return $"{b64}.{sig}";
+    }
+
+    private PendingMergePayload? VerifyMergeToken(string? token)
+    {
+        if (string.IsNullOrWhiteSpace(token)) return null;
+        var parts = token.Split('.', 2);
+        if (parts.Length != 2) return null;
+
+        var expectedSig = ComputeMergeHmac(parts[0]);
+        if (parts[1].Length != expectedSig.Length || !CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(parts[1]),
+            Encoding.UTF8.GetBytes(expectedSig)))
+            return null;
+
+        try
+        {
+            var json = Encoding.UTF8.GetString(Convert.FromBase64String(parts[0]));
+            var payload = JsonSerializer.Deserialize<PendingMergePayload>(json);
+            if (payload is null || DateTimeOffset.UtcNow.ToUnixTimeSeconds() > payload.ExpiresAtUnix)
+                return null;
+            return payload;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private string ComputeMergeHmac(string data)
+    {
+        var secret = _configuration?["OAuth2:SecretKey"] ?? "MyImgTools.AccountMerge.Secret";
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+        return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes($"merge|{data}"))).ToLowerInvariant();
+    }
+
+    private static string ComputeLibraryOwnerHash(string secret, Guid userId, string assetKey, string thumbKey)
+    {
+        var payload = Encoding.UTF8.GetBytes($"{userId:N}|{assetKey.Trim()}|{thumbKey.Trim()}");
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+        return Convert.ToHexString(hmac.ComputeHash(payload)).ToLowerInvariant();
+    }
+
+    private static string ComputeLibraryContentHash(Guid userId, string assetKey)
+    {
+        var payload = Encoding.UTF8.GetBytes($"{userId:N}:{assetKey.Trim().ToLowerInvariant()}");
+        return Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+    }
+
+    private async Task<OAuthTokenResponse?> IssueFreshTokenForUserAsync(UserAccount user, CancellationToken cancellationToken)
+    {
+        var studioClient = _oauthOptions?.Clients.FirstOrDefault(c =>
+            c.AllowedGrantTypes.Any(g => string.Equals(g, "password", StringComparison.OrdinalIgnoreCase)));
+        if (studioClient is null || string.IsNullOrWhiteSpace(studioClient.ClientSecret) || _userRepository is null)
+            return null;
+
+        var ephemeralPassword = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+        var originalHash = user.PasswordHash;
+        user.UpdatePasswordHash(PasswordHasher.Hash(ephemeralPassword));
+        await _userRepository.UpdateAsync(user, cancellationToken);
+        try
+        {
+            var result = _tokenService.IssueToken(new OAuthTokenRequest(
+                GrantType: "password",
+                ClientId: studioClient.ClientId,
+                ClientSecret: studioClient.ClientSecret,
+                Username: user.Username,
+                Password: ephemeralPassword));
+            return result.Succeeded ? result.Token : null;
+        }
+        finally
+        {
+            user.UpdatePasswordHash(originalHash);
+            await _userRepository.UpdateAsync(user, cancellationToken);
+        }
     }
 
     private async Task<(string? Email, string? DisplayName, ActionResult? Error)> ExchangeSocialCodeAsync(
