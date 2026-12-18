@@ -172,8 +172,56 @@ var contentTypeProvider = new FileExtensionContentTypeProvider();
 contentTypeProvider.Mappings[".webp"] = "image/webp";
 contentTypeProvider.Mappings[".avif"] = "image/avif";
 
-app.MapGet("/files/{*storageKey}", async (string storageKey, IObjectStorageService objectStorage, CancellationToken ct) =>
+static bool IsAdminPrincipal(System.Security.Claims.ClaimsPrincipal user)
 {
+    if (user.IsInRole("Admin")
+        || string.Equals(user.FindFirst("is_admin")?.Value, "true", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(user.FindFirst(System.Security.Claims.ClaimTypes.Role)?.Value, "Admin", StringComparison.OrdinalIgnoreCase))
+        return true;
+
+    return user.Claims.Any(c =>
+        (c.Type == "scope" || c.Type == "scp")
+        && c.Value.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Contains("users.manage", StringComparer.OrdinalIgnoreCase));
+}
+
+static bool IsPaidOrAdminPrincipal(System.Security.Claims.ClaimsPrincipal user)
+{
+    if (IsAdminPrincipal(user)) return true;
+    var planClaim = user.FindFirst("plan_tier")?.Value ?? user.FindFirst("plan")?.Value ?? "Free";
+    return string.Equals(planClaim, "Paid", StringComparison.OrdinalIgnoreCase);
+}
+
+static bool IsSafeStorageKey(string? storageKey)
+{
+    if (string.IsNullOrWhiteSpace(storageKey) || storageKey.Length > 512) return false;
+    if (storageKey.Contains("..", StringComparison.Ordinal)
+        || storageKey.Contains('\\', StringComparison.Ordinal)
+        || storageKey.StartsWith('/')
+        || storageKey.Any(c => char.IsControl(c)))
+        return false;
+    return true;
+}
+
+app.MapGet("/files/{*storageKey}", async (
+    string storageKey,
+    System.Security.Claims.ClaimsPrincipal user,
+    IObjectStorageService objectStorage,
+    CancellationToken ct) =>
+{
+    if (!IsSafeStorageKey(storageKey))
+        return Results.BadRequest(new { message = "Chave de arquivo inválida." });
+
+    // Isolamento de dono para chaves prefixadas com u/{ownerId}/
+    if (storageKey.StartsWith("u/", StringComparison.OrdinalIgnoreCase) && !IsAdminPrincipal(user))
+    {
+        var sub = user.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
+            ?? user.FindFirst("sub")?.Value;
+        var expectedPrefix = $"u/{sub}/";
+        if (string.IsNullOrWhiteSpace(sub) || !storageKey.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
+            return Results.Forbid();
+    }
+
     var file = await objectStorage.ReadAsync(storageKey, ct);
     if (file is null) return Results.NotFound();
 
@@ -192,9 +240,15 @@ aiGroup.MapGet("/providers", (IAiStudioRuntimeConfig cfg) => Results.Ok(new
     gemini = new { configured = cfg.GeminiConfigured, model = cfg.GeminiImageModel, feature = "Edição Generativa de Imagem por Prompt (Free Tier Dev)" }
 })).RequireAuthorization("media.read");
 
-// Configuração de chaves de API em tempo de execução
-aiGroup.MapPost("/config", (UpdateAiProvidersConfigRequest request, IAiStudioRuntimeConfig cfg) =>
+// Configuração de chaves de API em tempo de execução (RESTRITO A ADMINISTRADORES)
+aiGroup.MapPost("/config", (
+    UpdateAiProvidersConfigRequest request,
+    System.Security.Claims.ClaimsPrincipal user,
+    IAiStudioRuntimeConfig cfg) =>
 {
+    if (!IsAdminPrincipal(user))
+        return Results.Forbid();
+
     cfg.Update(request);
     return Results.Ok(new
     {
@@ -638,9 +692,13 @@ aiGroup.MapPost("/social/free-music/{trackId}", async (
 
 aiGroup.MapPost("/social/tts", async (
     SocialTtsRequest request,
+    System.Security.Claims.ClaimsPrincipal user,
     ISocialMediaStudioService social,
     CancellationToken ct) =>
 {
+    if (!IsPaidOrAdminPrincipal(user))
+        return Results.Json(new { message = "A geração de narração com IA é exclusiva do Plano Pago (Pro)." }, statusCode: StatusCodes.Status403Forbidden);
+
     if (string.IsNullOrWhiteSpace(request.Text))
         return Results.BadRequest(new { message = "Informe o texto para gerar o áudio." });
 
@@ -661,9 +719,13 @@ aiGroup.MapPost("/social/tts", async (
 
 aiGroup.MapPost("/social/voice-change", async (
     HttpRequest req,
+    System.Security.Claims.ClaimsPrincipal user,
     ISocialMediaStudioService social,
     CancellationToken ct) =>
 {
+    if (!IsPaidOrAdminPrincipal(user))
+        return Results.Json(new { message = "A troca de narrador com IA é exclusiva do Plano Pago (Pro)." }, statusCode: StatusCodes.Status403Forbidden);
+
     if (!req.HasFormContentType)
         return Results.BadRequest(new { message = "Envie o arquivo de áudio." });
 
@@ -696,16 +758,13 @@ aiGroup.MapPost("/social/generate-video", async (
     ISocialMediaStudioService social,
     CancellationToken ct) =>
 {
+    if (!IsPaidOrAdminPrincipal(user))
+        return Results.Json(new { message = "A geração de vídeo com IA é exclusiva do Plano Pago (Pro)." }, statusCode: StatusCodes.Status403Forbidden);
+
     if (string.IsNullOrWhiteSpace(request.Prompt))
         return Results.BadRequest(new { message = "Descreva o vídeo desejado." });
 
-    var planClaim = user.FindFirst("plan_tier")?.Value ?? user.FindFirst("plan")?.Value ?? "Free";
-    var isPaidOrAdmin = string.Equals(planClaim, "Paid", StringComparison.OrdinalIgnoreCase)
-        || user.IsInRole("Admin")
-        || string.Equals(user.FindFirst("is_admin")?.Value, "true", StringComparison.OrdinalIgnoreCase);
-
-    var effective = isPaidOrAdmin ? request : request with { QualityTier = "draft" };
-    var res = await social.GenerateShortVideoAsync(effective, ct);
+    var res = await social.GenerateShortVideoAsync(request, ct);
     return Results.Ok(res);
 }).RequireAuthorization("media.write").DisableAntiforgery();
 

@@ -125,9 +125,17 @@ app.MapGet("/formats", (IImageFormatConverterService converter) => Results.Ok(ne
     defaultIcoSizes = new[] { 16, 32, 48, 256 }
 }));
 
-// Download autenticado direto do Cloudflare R2 (ou fallback local)
+// Download autenticado direto do Cloudflare R2 (ou fallback local) com validação contra Path Traversal
 app.MapGet("/files/{*storageKey}", async (string storageKey, IObjectStorageService storage, CancellationToken ct) =>
 {
+    if (string.IsNullOrWhiteSpace(storageKey)
+        || storageKey.Length > 512
+        || storageKey.Contains("..", StringComparison.Ordinal)
+        || storageKey.Contains('\\', StringComparison.Ordinal)
+        || storageKey.StartsWith('/')
+        || storageKey.Any(char.IsControl))
+        return Results.BadRequest(new { message = "Chave de arquivo inválida." });
+
     var file = await storage.ReadAsync(storageKey, ct);
     if (file is null) return Results.NotFound();
 

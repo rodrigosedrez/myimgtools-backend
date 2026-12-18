@@ -409,7 +409,9 @@ public class OAuthController : ControllerBase
         var normalizedEmail = email.Trim().ToLowerInvariant();
         var user = await _userRepository!.GetBySocialEmailAsync(provider, normalizedEmail, cancellationToken)
             ?? await _userRepository.GetByEmailAsync(normalizedEmail, cancellationToken);
-        var syntheticPassword = $"SocialOAuth!{provider}_{normalizedEmail}";
+
+        // Segredo criptográfico efêmero (256 bits) — nunca previsível nem reutilizado
+        var ephemeralPassword = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
 
         if (user is null)
         {
@@ -428,11 +430,12 @@ public class OAuthController : ControllerBase
             if (await _userRepository.GetByUsernameAsync(cleanUsername, cancellationToken) is not null)
                 cleanUsername = $"{cleanUsername}_{Random.Shared.Next(100, 999)}";
 
+            var permanentRandomPassword = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
             var scopes = string.Join(' ', OAuth2Scopes.StandardUserScopes);
             user = new UserAccount(
                 username: cleanUsername,
                 email: normalizedEmail,
-                passwordHash: PasswordHasher.Hash(syntheticPassword),
+                passwordHash: PasswordHasher.Hash(permanentRandomPassword),
                 isAdmin: false,
                 allowedScopes: scopes,
                 adminKeyHash: null,
@@ -457,12 +460,25 @@ public class OAuthController : ControllerBase
             if (!user.IsActive)
                 return Unauthorized(new { message = "Conta desativada." });
 
+            // Rotaciona automaticamente qualquer hash sintético legado previsível para 256 bits aleatórios
+            var legacyPredictable = $"SocialOAuth!{provider}_{normalizedEmail}";
+            var rotated = false;
+            if (PasswordHasher.Verify(legacyPredictable, user.PasswordHash))
+            {
+                var secureRandom = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+                user.UpdatePasswordHash(PasswordHasher.Hash(secureRandom));
+                rotated = true;
+            }
+
             if ((provider == "google" && string.IsNullOrWhiteSpace(user.GoogleEmail)) ||
                 (provider == "facebook" && string.IsNullOrWhiteSpace(user.FacebookEmail)))
             {
                 user.LinkSocialAccount(provider, normalizedEmail);
-                await _userRepository.UpdateAsync(user, cancellationToken);
+                rotated = true;
             }
+
+            if (rotated)
+                await _userRepository.UpdateAsync(user, cancellationToken);
         }
 
         var studioClient = _oauthOptions?.Clients.FirstOrDefault(c =>
@@ -472,22 +488,19 @@ public class OAuthController : ControllerBase
             return StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "Cliente OAuth interno não configurado." });
 
         var originalHash = user.PasswordHash;
-        var hashSwapped = false;
-        if (!PasswordHasher.Verify(syntheticPassword, originalHash))
+        OAuthTokenResult result;
+        user.UpdatePasswordHash(PasswordHasher.Hash(ephemeralPassword));
+        await _userRepository.UpdateAsync(user, cancellationToken);
+        try
         {
-            user.UpdatePasswordHash(PasswordHasher.Hash(syntheticPassword));
-            await _userRepository.UpdateAsync(user, cancellationToken);
-            hashSwapped = true;
+            result = _tokenService.IssueToken(new OAuthTokenRequest(
+                GrantType: "password",
+                ClientId: studioClient.ClientId,
+                ClientSecret: studioClient.ClientSecret,
+                Username: user.Username,
+                Password: ephemeralPassword));
         }
-
-        var result = _tokenService.IssueToken(new OAuthTokenRequest(
-            GrantType: "password",
-            ClientId: studioClient.ClientId,
-            ClientSecret: studioClient.ClientSecret,
-            Username: user.Username,
-            Password: syntheticPassword));
-
-        if (hashSwapped)
+        finally
         {
             user.UpdatePasswordHash(originalHash);
             await _userRepository.UpdateAsync(user, cancellationToken);

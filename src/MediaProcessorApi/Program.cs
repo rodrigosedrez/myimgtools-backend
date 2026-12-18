@@ -183,6 +183,14 @@ app.MapGet("/presets", HandlePresets).RequireAuthorization("presets.read");
 // Download/Preview de arquivo gerado direto do Cloudflare R2 (ou disco local fallback)
 async Task<IResult> HandleGetFile(string storageKey, IObjectStorageService storage, CancellationToken ct)
 {
+    if (string.IsNullOrWhiteSpace(storageKey)
+        || storageKey.Length > 512
+        || storageKey.Contains("..", StringComparison.Ordinal)
+        || storageKey.Contains('\\', StringComparison.Ordinal)
+        || storageKey.StartsWith('/')
+        || storageKey.Any(char.IsControl))
+        return Results.BadRequest(new { message = "Chave de arquivo inválida." });
+
     var file = await storage.ReadAsync(storageKey, ct);
     if (file is null)
         return Results.NotFound();
