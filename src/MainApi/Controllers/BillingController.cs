@@ -126,6 +126,63 @@ public class BillingController : ControllerBase
             offer.CreditsGranted));
     }
 
+    // Confirmação direta pós-retorno do Checkout Stripe (idempotente com o webhook via ExternalReference)
+    [HttpPost("confirm-session")]
+    [Authorize]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> ConfirmCheckoutSession(
+        [FromQuery] string sessionId,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId) || !sessionId.StartsWith("cs_", StringComparison.Ordinal))
+            return BadRequest(new { message = "Sessão de pagamento inválida." });
+
+        var username = User.FindFirstValue(ClaimTypes.Name);
+        if (string.IsNullOrWhiteSpace(username))
+            return Unauthorized();
+
+        var currentUser = await _userRepository.GetByUsernameAsync(username, cancellationToken);
+        if (currentUser is null)
+            return NotFound();
+
+        using var doc = await _stripeService.RetrieveCheckoutSessionAsync(sessionId, cancellationToken);
+        if (doc is null)
+            return BadRequest(new { error = "connection_error", message = "Não foi possível confirmar o pagamento neste momento." });
+
+        var sessionObj = doc.RootElement;
+        var paymentStatus = sessionObj.TryGetProperty("payment_status", out var statusEl) ? statusEl.GetString() : null;
+        if (!string.Equals(paymentStatus, "paid", StringComparison.OrdinalIgnoreCase))
+        {
+            return Ok(new
+            {
+                confirmed = false,
+                paymentStatus = paymentStatus ?? "unpaid",
+                creditBalance = currentUser.CreditBalance,
+                planTier = currentUser.PlanTier.ToString()
+            });
+        }
+
+        if (sessionObj.TryGetProperty("metadata", out var metadata) &&
+            metadata.TryGetProperty("user_id", out var uEl) &&
+            Guid.TryParse(uEl.GetString(), out var metaUserId) &&
+            metaUserId != currentUser.Id)
+        {
+            return Forbid();
+        }
+
+        await HandleCheckoutCompletedAsync(sessionObj, cancellationToken);
+        var refreshed = await _userRepository.GetByIdAsync(currentUser.Id, cancellationToken) ?? currentUser;
+
+        return Ok(new
+        {
+            confirmed = true,
+            paymentStatus = "paid",
+            creditBalance = refreshed.CreditBalance,
+            planTier = refreshed.PlanTier.ToString()
+        });
+    }
+
     // Webhook oficial da Stripe (validado via HMAC-SHA256 no header Stripe-Signature)
     [HttpPost("webhook")]
     [AllowAnonymous]

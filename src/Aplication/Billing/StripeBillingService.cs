@@ -25,6 +25,9 @@ public interface IStripeBillingService
         string? customSuccessUrl = null,
         string? customCancelUrl = null,
         CancellationToken cancellationToken = default);
+    Task<JsonDocument?> RetrieveCheckoutSessionAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default);
     bool VerifyWebhookSignature(string payload, string? stripeSignatureHeader, DateTimeOffset? utcNow = null);
 }
 
@@ -66,16 +69,18 @@ public sealed class StripeBillingService : IStripeBillingService
         var formFields = BuildCheckoutFormFields(userId, userEmail, offer, mode, successUrl, cancelUrl);
 
         var endpoint = $"{_options.ApiBaseUrl.TrimEnd('/')}/v1/checkout/sessions";
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        var (ok, body) = await PostStripeCheckoutAsync(endpoint, formFields, cancellationToken);
+
+        // Fallback automático: se algum método secundário (ex.: Pix) não estiver habilitado na conta Stripe,
+        // tenta novamente usando apenas cartão para garantir que o checkout sempre abra com sucesso.
+        if (!ok && offer.SupportedPaymentMethods.Length > 1)
         {
-            Content = new FormUrlEncodedContent(formFields)
-        };
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.SecretKey);
+            var cardOnlyOffer = offer with { SupportedPaymentMethods = ["card"] };
+            var fallbackFields = BuildCheckoutFormFields(userId, userEmail, cardOnlyOffer, mode, successUrl, cancelUrl);
+            (ok, body) = await PostStripeCheckoutAsync(endpoint, fallbackFields, cancellationToken);
+        }
 
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-
-        if (!response.IsSuccessStatusCode)
+        if (!ok)
         {
             return new StripeCheckoutSessionResult(false, null, null, "Erro de conexão com o serviço de pagamento. Tente novamente em instantes.");
         }
@@ -90,8 +95,51 @@ public sealed class StripeBillingService : IStripeBillingService
         }
         catch (JsonException)
         {
-            return new StripeCheckoutSessionResult(false, null, null, "Resposta inesperada da API Stripe.");
+            return new StripeCheckoutSessionResult(false, null, null, "Erro de conexão com o serviço de pagamento. Tente novamente em instantes.");
         }
+    }
+
+    public async Task<JsonDocument?> RetrieveCheckoutSessionAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!_options.IsConfigured || string.IsNullOrWhiteSpace(sessionId))
+            return null;
+
+        var safeId = Uri.EscapeDataString(sessionId.Trim());
+        var endpoint = $"{_options.ApiBaseUrl.TrimEnd('/')}/v1/checkout/sessions/{safeId}";
+        using var request = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.SecretKey);
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+            return null;
+
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        try
+        {
+            return JsonDocument.Parse(body);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private async Task<(bool Ok, string Body)> PostStripeCheckoutAsync(
+        string endpoint,
+        List<KeyValuePair<string, string>> formFields,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        {
+            Content = new FormUrlEncodedContent(formFields)
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.SecretKey);
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        return (response.IsSuccessStatusCode, body);
     }
 
     public static List<KeyValuePair<string, string>> BuildCheckoutFormFields(
@@ -133,7 +181,7 @@ public sealed class StripeBillingService : IStripeBillingService
 
         for (var i = 0; i < offer.SupportedPaymentMethods.Length; i++)
         {
-            fields.Add(new($"allowed_payment_method_types[{i}]", offer.SupportedPaymentMethods[i]));
+            fields.Add(new($"payment_method_types[{i}]", offer.SupportedPaymentMethods[i]));
         }
 
         return fields;

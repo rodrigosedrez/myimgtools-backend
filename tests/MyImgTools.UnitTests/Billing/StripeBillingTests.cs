@@ -57,15 +57,15 @@ public class StripeBillingTests
         Assert.Contains("pix", brSmallPack!.SupportedPaymentMethods);
         Assert.Contains("card", brSmallPack.SupportedPaymentMethods);
 
-        // Tabela de custos por serviço deve diferenciar local vs IA externa paga
+        // Tabela de custos por serviço deve diferenciar operações padrão vs IA vs Estúdio Pro
         var costs = BillingCatalog.GetServiceCosts();
         var localOptimize = costs.Single(c => c.OperationCode == "media.optimize");
         var localAiBg = costs.Single(c => c.OperationCode == "ai.remove_background_local");
-        var proAiBg = costs.Single(c => c.OperationCode == "ai.contextual_background_pro");
+        var proAudioBlock = costs.Single(c => c.OperationCode == "ai.social_tts_block");
 
         Assert.Equal(1, localOptimize.CreditsCost);
         Assert.Equal(2, localAiBg.CreditsCost);
-        Assert.True(proAiBg.CreditsCost > localAiBg.CreditsCost);
+        Assert.True(proAudioBlock.CreditsCost > localAiBg.CreditsCost);
     }
 
     [Fact]
@@ -91,6 +91,8 @@ public class StripeBillingTests
         Assert.Equal("Bearer", handler.LastRequest!.Headers.Authorization?.Scheme);
         Assert.Contains("currency", handler.LastFormBody!);
         Assert.Contains("brl", handler.LastFormBody!);
+        Assert.Contains("payment_method_types", handler.LastFormBody!);
+        Assert.DoesNotContain("allowed_payment_method_types", handler.LastFormBody!);
         Assert.Contains("pix", handler.LastFormBody!);
         Assert.Contains(userId.ToString(), handler.LastFormBody!);
     }
