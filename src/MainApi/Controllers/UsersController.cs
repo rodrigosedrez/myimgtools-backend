@@ -47,7 +47,9 @@ public class UsersController : ControllerBase
         UserPlanTier PlanTier,
         byte QueuePriority,
         int CreditBalance,
-        IReadOnlyList<CreditTransactionResponse> RecentTransactions);
+        IReadOnlyList<CreditTransactionResponse> RecentTransactions,
+        int TotalCreditsSpent = 0,
+        int TotalCreditsReceived = 0);
     public sealed record UserAccountResponse(
         Guid Id,
         string Username,
@@ -322,14 +324,19 @@ public class UsersController : ControllerBase
         if (user is null)
             return NotFound(new { message = "Usuário não encontrado." });
 
-        var transactions = await _creditTransactionRepository.GetByUserIdAsync(user.Id, limit, cancellationToken);
+        var allTransactions = await _creditTransactionRepository.GetByUserIdAsync(user.Id, 10000, cancellationToken);
+        var totalSpent = allTransactions.Where(t => t.Amount < 0).Sum(t => Math.Abs(t.Amount));
+        var totalReceived = allTransactions.Where(t => t.Amount > 0).Sum(t => t.Amount);
+        var recent = allTransactions.Take(Math.Clamp(limit, 1, 200)).Select(ToCreditResponse).ToList();
         return Ok(new UserCreditsSummaryResponse(
             user.Id,
             user.Username,
             user.PlanTier,
             user.PlanTier.ToRabbitMqPriority(),
             user.CreditBalance,
-            transactions.Select(ToCreditResponse).ToList()));
+            recent,
+            totalSpent,
+            totalReceived));
     }
 
     // Debita créditos do usuário autenticado (retorna 402 Payment Required se saldo insuficiente)
@@ -397,14 +404,19 @@ public class UsersController : ControllerBase
         if (user is null)
             return NotFound();
 
-        var transactions = await _creditTransactionRepository.GetByUserIdAsync(user.Id, limit, cancellationToken);
+        var allTransactions = await _creditTransactionRepository.GetByUserIdAsync(user.Id, 10000, cancellationToken);
+        var totalSpent = allTransactions.Where(t => t.Amount < 0).Sum(t => Math.Abs(t.Amount));
+        var totalReceived = allTransactions.Where(t => t.Amount > 0).Sum(t => t.Amount);
+        var recent = allTransactions.Take(Math.Clamp(limit, 1, 200)).Select(ToCreditResponse).ToList();
         return Ok(new UserCreditsSummaryResponse(
             user.Id,
             user.Username,
             user.PlanTier,
             user.PlanTier.ToRabbitMqPriority(),
             user.CreditBalance,
-            transactions.Select(ToCreditResponse).ToList()));
+            recent,
+            totalSpent,
+            totalReceived));
     }
 
     // Conceder/recarregar créditos para um usuário (somente Administrador único ou webhook autenticado via X-Admin-Key)

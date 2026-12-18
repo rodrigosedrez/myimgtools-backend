@@ -341,9 +341,13 @@ using (var scope = app.Services.CreateScope())
             }
             if (existingAdmin.CreditBalance < admCredits)
             {
-                var monthRef = $"admin_monthly:{existingAdmin.Id:N}:{DateTime.UtcNow:yyyyMM}";
-                var alreadyRefilledThisMonth = await creditTxRepo.ExistsByExternalReferenceAsync(monthRef);
-                if (!alreadyRefilledThisMonth)
+                var monthKey = DateTime.UtcNow.ToString("yyyyMM");
+                var monthRef = $"admin_monthly:{existingAdmin.Id:N}:{monthKey}";
+                var bootstrapMonthRef = $"admin_bootstrap:{existingAdmin.Id:N}:{monthKey}";
+                var alreadyGrantedThisMonth =
+                    await creditTxRepo.ExistsByExternalReferenceAsync(monthRef) ||
+                    await creditTxRepo.ExistsByExternalReferenceAsync(bootstrapMonthRef);
+                if (!alreadyGrantedThisMonth)
                 {
                     var delta = admCredits - existingAdmin.CreditBalance;
                     var refillTx = existingAdmin.AddCredits(
