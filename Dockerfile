@@ -16,9 +16,13 @@ RUN dotnet restore src/MainApi/MainApi.csproj
 COPY src/ src/
 RUN dotnet publish src/MainApi/MainApi.csproj -c Release -o /app/publish /p:UseAppHost=false
 
-# Stage 2: Runtime (.NET 11 ASP.NET Core)
+# Stage 2: Runtime (.NET 11 ASP.NET Core + FFmpeg para streaming de baixa qualidade na Biblioteca)
 FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS final
 WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 
 ENV ASPNETCORE_URLS=http://+:8080
 EXPOSE 8080

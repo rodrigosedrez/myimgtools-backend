@@ -290,7 +290,170 @@ public sealed class LibraryController : ControllerBase
         if (file is null)
             return NotFound();
 
-        return File(file.Value.Bytes, file.Value.ContentType);
+        return File(file.Value.Bytes, file.Value.ContentType, enableRangeProcessing: true);
+    }
+
+    // Gera um ticket assinado (HMAC-SHA256, 10 min) para streaming eficiente de prévia em baixa qualidade
+    [HttpGet("{id:guid}/stream-ticket")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> GetPreviewStreamTicket(Guid id, CancellationToken cancellationToken = default)
+    {
+        var user = await ResolveAuthenticatedUserAsync(cancellationToken);
+        if (user is null)
+            return Unauthorized();
+
+        var item = await _libraryRepository.GetByIdForUserAsync(id, user.Id, cancellationToken);
+        if (item is null || !VerifyOwnershipIntegrity(item, user.Id))
+            return NotFound(new { message = "Item não encontrado na sua biblioteca." });
+
+        var kind = DetectMediaKind(item.AssetContentType, item.AssetFileName);
+        if (kind is not ("audio" or "video"))
+            return BadRequest(new { message = "Este item não é um áudio ou vídeo para streaming." });
+
+        var exp = DateTimeOffset.UtcNow.AddMinutes(10).ToUnixTimeSeconds();
+        var uid = user.Id.ToString("N");
+        var sig = ComputeStreamSignature(id, uid, exp);
+        var streamUrl = $"/api/v1/library/{id:D}/preview-stream?uid={uid}&exp={exp}&sig={sig}";
+
+        return Ok(new
+        {
+            streamUrl,
+            mediaKind = kind,
+            quality = "low-preview",
+            expiresAtUnix = exp
+        });
+    }
+
+    // Streaming progressivo (HTTP 206 Range Requests) em baixa qualidade (32kbps áudio / 480p CRF 32 +faststart vídeo)
+    [HttpGet("{id:guid}/preview-stream")]
+    [AllowAnonymous]
+    public async Task<IActionResult> StreamLowQualityPreview(
+        Guid id,
+        [FromQuery] string uid,
+        [FromQuery] long exp,
+        [FromQuery] string sig,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(uid) || string.IsNullOrWhiteSpace(sig) || !Guid.TryParseExact(uid, "N", out var userId))
+            return Unauthorized();
+
+        if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > exp)
+            return Unauthorized(new { message = "Ticket de streaming expirado." });
+
+        var expectedSig = ComputeStreamSignature(id, uid, exp);
+        if (sig.Length != expectedSig.Length || !CryptographicOperations.FixedTimeEquals(
+            Encoding.UTF8.GetBytes(sig),
+            Encoding.UTF8.GetBytes(expectedSig)))
+            return Unauthorized();
+
+        var item = await _libraryRepository.GetByIdForUserAsync(id, userId, cancellationToken);
+        if (item is null || !VerifyOwnershipIntegrity(item, userId))
+            return NotFound();
+
+        if (_objectStorage is null)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable);
+
+        var kind = DetectMediaKind(item.AssetContentType, item.AssetFileName);
+        if (kind is not ("audio" or "video"))
+            return BadRequest();
+
+        var cacheDir = Path.Combine(Path.GetTempPath(), "myimgtools_stream_cache");
+        Directory.CreateDirectory(cacheDir);
+        var outExt = kind == "audio" ? ".mp3" : ".mp4";
+        var outMime = kind == "audio" ? "audio/mpeg" : "video/mp4";
+        var cachedPath = Path.Combine(cacheDir, $"{item.Id:N}_low{outExt}");
+
+        if (!System.IO.File.Exists(cachedPath) || new FileInfo(cachedPath).Length == 0)
+        {
+            var original = await _objectStorage.ReadAsync(item.AssetStorageKey, cancellationToken);
+            if (original is null)
+                return NotFound();
+
+            var srcExt = Path.GetExtension(item.AssetFileName);
+            if (string.IsNullOrWhiteSpace(srcExt) || srcExt.Length > 8)
+                srcExt = outExt;
+
+            var tmpIn = Path.Combine(cacheDir, $"{item.Id:N}_{Guid.NewGuid():N}_src{srcExt}");
+            var tmpOut = Path.Combine(cacheDir, $"{item.Id:N}_{Guid.NewGuid():N}_low{outExt}");
+            try
+            {
+                await System.IO.File.WriteAllBytesAsync(tmpIn, original.Value.Bytes, cancellationToken);
+
+                // Baixa qualidade otimizada para prévia rápida e economia de banda (Range + faststart)
+                var ffmpegArgs = kind == "audio"
+                    ? $"-y -i \"{tmpIn}\" -vn -ac 1 -ar 22050 -b:a 32k -f mp3 \"{tmpOut}\""
+                    : $"-y -i \"{tmpIn}\" -vf \"scale='min(480,iw)':-2\" -c:v libx264 -preset ultrafast -crf 32 -r 24 -c:a aac -ac 1 -b:a 48k -movflags +faststart \"{tmpOut}\"";
+
+                var transcoded = await RunFfmpegPreviewAsync(ffmpegArgs, cancellationToken);
+                if (transcoded && System.IO.File.Exists(tmpOut) && new FileInfo(tmpOut).Length > 0)
+                {
+                    System.IO.File.Move(tmpOut, cachedPath, overwrite: true);
+                }
+                else
+                {
+                    // Fallback seguro: entrega com Range Processing caso ffmpeg não esteja disponível
+                    return File(original.Value.Bytes, original.Value.ContentType, enableRangeProcessing: true);
+                }
+            }
+            finally
+            {
+                try { if (System.IO.File.Exists(tmpIn)) System.IO.File.Delete(tmpIn); } catch { }
+                try { if (System.IO.File.Exists(tmpOut)) System.IO.File.Delete(tmpOut); } catch { }
+            }
+        }
+
+        Response.Headers["Cache-Control"] = "private, max-age=300";
+        Response.Headers["Content-Disposition"] = "inline";
+        return PhysicalFile(cachedPath, outMime, enableRangeProcessing: true);
+    }
+
+    private string ComputeStreamSignature(Guid itemId, string uid, long exp)
+    {
+        var keyBytes = Encoding.UTF8.GetBytes(_hashSecret);
+        var payload = Encoding.UTF8.GetBytes($"stream|{itemId:N}|{uid}|{exp}");
+        using var hmac = new HMACSHA256(keyBytes);
+        return Convert.ToHexString(hmac.ComputeHash(payload)).ToLowerInvariant();
+    }
+
+    private static string DetectMediaKind(string? contentType, string? fileName)
+    {
+        var ct = (contentType ?? string.Empty).ToLowerInvariant();
+        var fn = (fileName ?? string.Empty).ToLowerInvariant();
+        if (ct.StartsWith("audio/") || fn.EndsWith(".mp3") || fn.EndsWith(".wav") || fn.EndsWith(".m4a") || fn.EndsWith(".ogg") || fn.EndsWith(".webm"))
+            return ct.StartsWith("video/") ? "video" : "audio";
+        if (ct.StartsWith("video/") || fn.EndsWith(".mp4") || fn.EndsWith(".mov") || fn.EndsWith(".mkv"))
+            return "video";
+        return "other";
+    }
+
+    private static async Task<bool> RunFfmpegPreviewAsync(string arguments, CancellationToken ct)
+    {
+        try
+        {
+            using var proc = new System.Diagnostics.Process
+            {
+                StartInfo = new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = "ffmpeg",
+                    Arguments = arguments,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+            };
+            if (!proc.Start()) return false;
+            var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+            await proc.WaitForExitAsync(ct);
+            await Task.WhenAll(stderrTask, stdoutTask);
+            return proc.ExitCode == 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     [HttpDelete("{id:guid}")]
