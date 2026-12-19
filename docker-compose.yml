@@ -161,10 +161,10 @@ services:
       AdminBootstrap__Users__1__MonthlyCredits: "2000"
       OAuth2__Clients__0__ClientId: myimgtools-studio
       OAuth2__Clients__0__ClientSecret: ${OAUTH2_STUDIO_CLIENT_SECRET}
-      OAuth2__Clients__1__ClientId: presets-catalog-collector
-      OAuth2__Clients__1__ClientSecret: ${OAUTH2_CATALOG_CLIENT_SECRET}
-      OAuth2__Clients__2__ClientId: media-processor-service
-      OAuth2__Clients__2__ClientSecret: ${OAUTH2_MEDIA_CLIENT_SECRET}
+      OAuth2__Clients__1__ClientId: myimgtools-worker
+      OAuth2__Clients__1__ClientSecret: ${OAUTH2_MEDIA_CLIENT_SECRET}
+      OAuth2__Clients__2__ClientId: myimgtools-catalog
+      OAuth2__Clients__2__ClientSecret: ${OAUTH2_CATALOG_CLIENT_SECRET}
       Stripe__SecretKey: ${STRIPE_SECRET_KEY:-}
       Stripe__PublishableKey: ${STRIPE_PUBLISHABLE_KEY:-}
       Stripe__WebhookSecret: ${STRIPE_WEBHOOK_SECRET:-}
@@ -199,7 +199,7 @@ services:
       OAuth2__Audience: ${OAUTH2_AUDIENCE}
       OAuth2__SecretKey: ${OAUTH2_SECRET_KEY}
       AiCollector__MainApiBaseUrl: http://mainapi:8080
-      AiCollector__OAuthClientId: presets-catalog-collector
+      AiCollector__OAuthClientId: myimgtools-catalog
       AiCollector__OAuthClientSecret: ${OAUTH2_CATALOG_CLIENT_SECRET}
       AiCollector__ApiKey: ${GEMINI_API_KEY:-}
       AiCollector__EnableScheduledSync: "true"
