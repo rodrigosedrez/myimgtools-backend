@@ -131,10 +131,30 @@ public sealed class AiCatalogOrchestrator : IAiCatalogOrchestrator
                             FormattingDescription: proposal.AiSummary,
                             SourceUrl: proposal.SourceUrl);
 
-                        var created = await _mainApiClient.CreateSystemPresetAsync(createRequest, cancellationToken);
-                        proposal.Status = ProposalStatus.Approved;
-                        proposal.ReviewedAtUtc = DateTime.UtcNow;
-                        proposal.PublishedPresetId = created.Id;
+                        PlatformPresetResponse? created = null;
+                        for (var pubAttempt = 1; pubAttempt <= 3; pubAttempt++)
+                        {
+                            try
+                            {
+                                created = await _mainApiClient.CreateSystemPresetAsync(createRequest, cancellationToken);
+                                break;
+                            }
+                            catch when (pubAttempt < 3 && !cancellationToken.IsCancellationRequested)
+                            {
+                                await Task.Delay(TimeSpan.FromMilliseconds(500 * pubAttempt), cancellationToken);
+                            }
+                            catch
+                            {
+                                // Mantém proposta pendente se a publicação falhar após 3 tentativas
+                            }
+                        }
+
+                        if (created is not null)
+                        {
+                            proposal.Status = ProposalStatus.Approved;
+                            proposal.ReviewedAtUtc = DateTime.UtcNow;
+                            proposal.PublishedPresetId = created.Id;
+                        }
                     }
 
                     createdForPortal++;

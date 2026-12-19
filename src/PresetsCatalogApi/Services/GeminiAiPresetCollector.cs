@@ -113,31 +113,50 @@ public sealed class GeminiAiPresetCollector : IAiPresetCollector
             }
         };
 
-        try
-        {
-            using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-            using var response = await _httpClient.PostAsync(endpoint, content, cancellationToken);
-            var rawBody = await response.Content.ReadAsStringAsync(cancellationToken);
+        const int maxAttempts = 3;
+        string? lastError = null;
 
-            if (!response.IsSuccessStatusCode)
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
             {
-                return new AiPortalCollectionOutput(
-                    Succeeded: false,
-                    Presets: [],
-                    GroundingSources: [],
-                    ErrorMessage: $"API Gemini retornou HTTP {(int)response.StatusCode}: {Truncate(rawBody, 220)}");
+                using var content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+                using var response = await _httpClient.PostAsync(endpoint, content, cancellationToken);
+                var rawBody = await response.Content.ReadAsStringAsync(cancellationToken);
+
+                if (response.IsSuccessStatusCode)
+                {
+                    var parsed = ParseGeminiResponse(rawBody, portal);
+                    if (parsed.Succeeded && parsed.Presets.Count > 0)
+                        return parsed;
+
+                    lastError = parsed.ErrorMessage ?? "Resposta sem presets válidos.";
+                }
+                else
+                {
+                    lastError = $"API Gemini retornou HTTP {(int)response.StatusCode}: {Truncate(rawBody, 220)}";
+                }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                lastError = $"Erro ao consultar IA para '{portal.Name}' (tentativa {attempt}/{maxAttempts}): {ex.Message}";
             }
 
-            return ParseGeminiResponse(rawBody, portal);
+            if (attempt < maxAttempts)
+                await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken);
         }
-        catch (Exception ex)
-        {
-            return new AiPortalCollectionOutput(
-                Succeeded: false,
-                Presets: [],
-                GroundingSources: [],
-                ErrorMessage: $"Erro ao consultar IA para '{portal.Name}': {ex.Message}");
-        }
+
+        // Após 3 tentativas sem sucesso na IA externa, utiliza o catálogo oficial interno do portal
+        var curatedPresets = BuildFallbackPresetsForPortal(portal);
+        var curatedSources = string.IsNullOrWhiteSpace(portal.ReferenceUrl)
+            ? Array.Empty<string>()
+            : new[] { portal.ReferenceUrl };
+
+        return new AiPortalCollectionOutput(
+            Succeeded: true,
+            Presets: curatedPresets,
+            GroundingSources: curatedSources,
+            ErrorMessage: $"Fallback oficial aplicado após {maxAttempts} tentativas ({lastError}).");
     }
 
     public static IReadOnlyList<AiDiscoveredPreset> BuildFallbackPresetsForPortal(EcommercePortalTarget portal)

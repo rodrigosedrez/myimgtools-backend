@@ -46,6 +46,9 @@ public sealed class ScheduledAiCatalogSyncService : BackgroundService, ISchedule
             "Agendamento automático da coleta IA ativado: execução periódica a cada {Days} dia(s).",
             IntervalDays);
 
+        // Aguarda inicialização da MainApi e popula automaticamente caso o banco esteja vazio (com até 3 tentativas)
+        await EnsureInitialCatalogPopulatedAsync(stoppingToken);
+
         if (_options.RunOnStartup)
         {
             await RunCollectionCycleAsync(stoppingToken);
@@ -62,30 +65,62 @@ public sealed class ScheduledAiCatalogSyncService : BackgroundService, ISchedule
         }
     }
 
+    private async Task EnsureInitialCatalogPopulatedAsync(CancellationToken stoppingToken)
+    {
+        const int maxAttempts = 3;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(attempt * 3), stoppingToken);
+                using var scope = _scopeFactory.CreateScope();
+                var mainApiClient = scope.ServiceProvider.GetRequiredService<IMainApiClient>();
+                var existing = await mainApiClient.GetPresetsAsync(stoppingToken);
+                if (existing.Count > 0)
+                {
+                    _logger.LogInformation("Catálogo já possui {Count} presets no banco de dados.", existing.Count);
+                    return;
+                }
+
+                _logger.LogInformation("Banco de presets vazio — disparando carga inicial da PresetsCatalogApi (tentativa {Attempt}/{Max}).", attempt, maxAttempts);
+                var orchestrator = scope.ServiceProvider.GetRequiredService<IAiCatalogOrchestrator>();
+                var report = await orchestrator.AnalyzeAsync(portalId: null, autoPublish: true, stoppingToken);
+                _logger.LogInformation("Carga inicial concluída: {Portals} portais, {Discovered} presets, {Proposals} publicados.",
+                    report.PortalsAnalyzed, report.TotalPresetsDiscovered, report.NewProposalsCreated);
+                return;
+            }
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "Falha na verificação/carga inicial de presets (tentativa {Attempt}/{Max}).", attempt, maxAttempts);
+            }
+        }
+    }
+
     private async Task RunCollectionCycleAsync(CancellationToken stoppingToken)
     {
-        if (!_aiConfig.IsConfigured)
+        const int maxAttempts = 3;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            _logger.LogWarning("Coleta agendada ignorada: GEMINI_API_KEY ainda não configurada.");
-            return;
-        }
+            try
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var orchestrator = scope.ServiceProvider.GetRequiredService<IAiCatalogOrchestrator>();
+                var report = await orchestrator.AnalyzeAsync(portalId: null, autoPublish: true, stoppingToken);
 
-        try
-        {
-            using var scope = _scopeFactory.CreateScope();
-            var orchestrator = scope.ServiceProvider.GetRequiredService<IAiCatalogOrchestrator>();
-            var report = await orchestrator.AnalyzeAsync(portalId: null, autoPublish: true, stoppingToken);
-
-            _logger.LogInformation(
-                "Coleta automática (a cada {Days} dias) concluída: {Portals} portais, {Discovered} presets descobertos, {Proposals} novas propostas.",
-                IntervalDays,
-                report.PortalsAnalyzed,
-                report.TotalPresetsDiscovered,
-                report.NewProposalsCreated);
-        }
-        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
-        {
-            _logger.LogError(ex, "Erro durante a coleta agendada de presets pela IA.");
+                _logger.LogInformation(
+                    "Coleta automática (a cada {Days} dias) concluída: {Portals} portais, {Discovered} presets descobertos, {Proposals} novas propostas.",
+                    IntervalDays,
+                    report.PortalsAnalyzed,
+                    report.TotalPresetsDiscovered,
+                    report.NewProposalsCreated);
+                return;
+            }
+            catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+            {
+                _logger.LogError(ex, "Erro durante a coleta agendada de presets (tentativa {Attempt}/{Max}).", attempt, maxAttempts);
+                if (attempt < maxAttempts)
+                    await Task.Delay(TimeSpan.FromSeconds(attempt * 2), stoppingToken);
+            }
         }
     }
 }

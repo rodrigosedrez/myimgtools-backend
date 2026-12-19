@@ -7,7 +7,7 @@ services:
   nginx:
     image: nginx:1.27-alpine
     container_name: myimgtools-prod-nginx
-    restart: unless-stopped
+    restart: always
     mem_limit: 128m
     depends_on:
       - mainapi
@@ -24,7 +24,7 @@ services:
   postgres:
     image: postgres:17-alpine
     container_name: myimgtools-prod-postgres
-    restart: unless-stopped
+    restart: always
     mem_limit: 768m
     command:
       - "postgres"
@@ -55,7 +55,7 @@ services:
       context: .
       dockerfile: src/RedisCache/Dockerfile
     container_name: myimgtools-prod-redis
-    restart: unless-stopped
+    restart: always
     mem_limit: 320m
     command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD}", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     volumes:
@@ -73,7 +73,7 @@ services:
       context: .
       dockerfile: src/RabbitMqBroker/Dockerfile
     container_name: myimgtools-prod-rabbitmq
-    restart: unless-stopped
+    restart: always
     mem_limit: 512m
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
@@ -93,8 +93,8 @@ services:
       context: .
       dockerfile: src/AiNeuralEngine/Dockerfile
     container_name: myimgtools-prod-neural-engine
-    restart: unless-stopped
-    mem_limit: 1536m
+    restart: always
+    mem_limit: 2560m
     environment:
       U2NET_HOME: /models
       REMBG_DEFAULT_MODEL: birefnet-general-lite
@@ -111,7 +111,7 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: myimgtools-prod-mainapi
-    restart: unless-stopped
+    restart: always
     mem_limit: 768m
     depends_on:
       postgres:
@@ -136,6 +136,7 @@ services:
       RabbitMq__MaxPriority: "10"
       RabbitMq__MaxConcurrency: "3"
       RabbitMq__Enabled: "true"
+      PresetsCatalogApi__BaseUrl: http://presetscatalogapi:8081
       Gateway__PresetsCatalogBaseUrl: http://presetscatalogapi:8081
       Gateway__MediaProcessorBaseUrl: http://mediaprocessorapi:8082
       Gateway__AiImageStudioBaseUrl: http://aiimagestudioapi:8083
@@ -187,7 +188,7 @@ services:
       context: .
       dockerfile: src/PresetsCatalogApi/Dockerfile
     container_name: myimgtools-prod-presets-catalog
-    restart: unless-stopped
+    restart: always
     mem_limit: 256m
     depends_on:
       - mainapi
@@ -198,6 +199,7 @@ services:
       OAuth2__Audience: ${OAUTH2_AUDIENCE}
       OAuth2__SecretKey: ${OAUTH2_SECRET_KEY}
       AiCollector__MainApiBaseUrl: http://mainapi:8080
+      AiCollector__OAuthClientId: presets-catalog-collector
       AiCollector__OAuthClientSecret: ${OAUTH2_CATALOG_CLIENT_SECRET}
       AiCollector__ApiKey: ${GEMINI_API_KEY:-}
       AiCollector__EnableScheduledSync: "true"
@@ -211,7 +213,7 @@ services:
       context: .
       dockerfile: src/MediaProcessorApi/Dockerfile
     container_name: myimgtools-prod-media-processor
-    restart: unless-stopped
+    restart: always
     mem_limit: 768m
     depends_on:
       - mainapi
@@ -239,7 +241,7 @@ services:
       context: .
       dockerfile: src/AiImageStudioApi/Dockerfile
     container_name: myimgtools-prod-ai-studio
-    restart: unless-stopped
+    restart: always
     mem_limit: 512m
     depends_on:
       - mainapi
@@ -285,7 +287,7 @@ services:
       context: .
       dockerfile: src/ImageConverterApi/Dockerfile
     container_name: myimgtools-prod-image-converter
-    restart: unless-stopped
+    restart: always
     mem_limit: 512m
     depends_on:
       - mainapi

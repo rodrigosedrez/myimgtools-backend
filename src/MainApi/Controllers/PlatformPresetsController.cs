@@ -114,15 +114,52 @@ public class PlatformPresetsController : ApiControllerBase
         return Ok(items);
     }
 
+    private static readonly SemaphoreSlim AutoSyncLock = new(1, 1);
+    private static DateTime _lastAutoSyncAttemptUtc = DateTime.MinValue;
+
     [HttpGet("summary")]
     [Authorize(Policy = OAuth2Scopes.PresetsRead)]
     [ProducesResponseType(StatusCodes.Status200OK)]
-    public async Task<IActionResult> GetSummaryByPlatform(CancellationToken cancellationToken)
+    public async Task<IActionResult> GetSummaryByPlatform(
+        [FromServices] IPresetsCatalogBridgeClient? catalogBridge = null,
+        CancellationToken cancellationToken = default)
     {
         if (!TryGetAuthenticatedOwnerId(out var ownerId))
             return UnauthorizedOwnerResult();
 
         var presets = await _platformPresetService.GetAvailableForOwnerAsync(ownerId, cancellationToken);
+
+        // Se o banco ainda não tiver presets, tenta até 3x via PresetsCatalogApi (com proteção anti-loop/cooldown de 2 min)
+        if (presets.Count == 0 && catalogBridge is not null && DateTime.UtcNow - _lastAutoSyncAttemptUtc > TimeSpan.FromMinutes(2))
+        {
+            if (await AutoSyncLock.WaitAsync(0, cancellationToken))
+            {
+                try
+                {
+                    _lastAutoSyncAttemptUtc = DateTime.UtcNow;
+                    var authHeader = Request.Headers.Authorization.ToString();
+                    var bearerToken = authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                        ? authHeader["Bearer ".Length..].Trim()
+                        : string.Empty;
+
+                    var syncResult = await catalogBridge.TriggerCatalogSyncAsync(bearerToken, null, cancellationToken);
+                    if (syncResult.Succeeded)
+                    {
+                        if (_cache is not null)
+                            await _cache.RemoveByPrefixAsync("presets:", cancellationToken);
+                        presets = await _platformPresetService.GetAvailableForOwnerAsync(ownerId, cancellationToken);
+                    }
+                }
+                catch
+                {
+                    // Retorna lista vazia com segurança sem entrar em loop
+                }
+                finally
+                {
+                    AutoSyncLock.Release();
+                }
+            }
+        }
 
         var byPlatform = presets
             .GroupBy(p => new { p.Platform, p.PortalName })
