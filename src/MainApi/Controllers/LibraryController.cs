@@ -576,15 +576,15 @@ public sealed class LibraryController : ControllerBase
         return new LibraryItemDto(
             Id: item.Id,
             Category: item.Category,
-            FolderName: item.FolderName,
-            SubFolder: item.SubFolder,
-            Title: item.Title,
+            FolderName: NormalizeUtf8Display(item.FolderName),
+            SubFolder: NormalizeUtf8Display(item.SubFolder),
+            Title: NormalizeUtf8Display(item.Title),
             OperationType: item.OperationType,
-            ChangeDetails: item.ChangeDetails,
+            ChangeDetails: NormalizeUtf8Display(item.ChangeDetails),
             SourceService: item.SourceService,
             ThumbnailStorageKey: item.ThumbnailStorageKey,
             AssetStorageKey: item.AssetStorageKey,
-            AssetFileName: item.AssetFileName,
+            AssetFileName: NormalizeUtf8Display(item.AssetFileName),
             AssetContentType: item.AssetContentType,
             IsEcommerceKit: item.IsEcommerceKit,
             Width: item.Width,
@@ -594,5 +594,25 @@ public sealed class LibraryController : ControllerBase
             DaysRemaining: daysRemaining,
             WillBeEvictedNext: willBeEvictedNext,
             OwnerHashShort: hashShort);
+    }
+
+    private static string NormalizeUtf8Display(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+            return string.Empty;
+
+        if (!value.Contains('Ã') && !value.Contains('Â') && !value.Contains('â'))
+            return value;
+
+        try
+        {
+            var latin1Bytes = Encoding.Latin1.GetBytes(value);
+            var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            return strictUtf8.GetString(latin1Bytes);
+        }
+        catch
+        {
+            return value;
+        }
     }
 }
