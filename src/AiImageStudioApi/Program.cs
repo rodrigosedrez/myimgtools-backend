@@ -578,7 +578,7 @@ aiGroup.MapGet("/stock-gallery/status", (IStockGalleryHealthMonitor healthMonito
         lastCheckedAtUtc = snap.LastCheckedAtUtc,
         nextCheckAtUtc = snap.NextCheckAtUtc
     });
-}).RequireAuthorization("media.read");
+}).AllowAnonymous();
 
 aiGroup.MapGet("/stock-gallery", async (
     string? query,
@@ -606,7 +606,7 @@ aiGroup.MapGet("/stock-gallery", async (
         ct,
         imageType);
     return Results.Ok(res);
-}).RequireAuthorization("media.read");
+}).AllowAnonymous();
 
 aiGroup.MapPost("/stock-gallery/import", async (
     StockGalleryImportRequest request,

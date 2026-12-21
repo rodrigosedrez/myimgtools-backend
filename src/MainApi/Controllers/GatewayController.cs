@@ -102,6 +102,17 @@ public class GatewayController : ControllerBase
     public Task ProxyMedia(string downstreamPath, CancellationToken ct) =>
         ForwardAsync(_options.MediaProcessorBaseUrl, $"/api/v1/{downstreamPath}", ct);
 
+    // Consulta pública de Elementos & Galeria gratuita (Pixabay) — evita falha 401 ao navegar elementos com sessão expirada
+    [HttpGet("ai/ai/stock-gallery")]
+    [AllowAnonymous]
+    public Task ProxyAiStockGallerySearch(CancellationToken ct) =>
+        ForwardAsync(_options.AiImageStudioBaseUrl, "/api/v1/ai/stock-gallery", ct);
+
+    [HttpGet("ai/ai/stock-gallery/status")]
+    [AllowAnonymous]
+    public Task ProxyAiStockGalleryStatus(CancellationToken ct) =>
+        ForwardAsync(_options.AiImageStudioBaseUrl, "/api/v1/ai/stock-gallery/status", ct);
+
     // Proxy seguro para AiImageStudioApi (exige autenticação JWT na borda do Gateway)
     [AcceptVerbs("GET", "POST", "PUT", "PATCH", "DELETE")]
     [Route("ai/{**downstreamPath}")]
