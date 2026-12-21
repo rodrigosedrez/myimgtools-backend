@@ -262,57 +262,66 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
         CancellationToken ct)
     {
         var chosenModel = string.IsNullOrWhiteSpace(neuralModel) ? _config.LocalNeuralDefaultModel : neuralModel.Trim();
-        try
+        const int maxAttempts = 2;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            using var form = new MultipartFormDataContent();
-            var fileContent = new ByteArrayContent(sourceBytes);
-            fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-            form.Add(fileContent, "file", string.IsNullOrWhiteSpace(fileName) ? "image.png" : fileName);
-            form.Add(new StringContent(chosenModel), "model");
-
-            using var res = await _httpClient.PostAsync($"{_config.LocalNeuralEngineUrl.TrimEnd('/')}/remove", form, ct);
-            if (!res.IsSuccessStatusCode)
+            try
             {
-                var err = await res.Content.ReadAsStringAsync(ct);
-                return Failed($"Neural Local ({chosenModel})", $"Motor neural retornou HTTP {(int)res.StatusCode}: {Truncate(err, 200)}");
+                using var form = new MultipartFormDataContent();
+                var fileContent = new ByteArrayContent(sourceBytes);
+                fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                form.Add(fileContent, "file", string.IsNullOrWhiteSpace(fileName) ? "image.png" : fileName);
+                form.Add(new StringContent(chosenModel), "model");
+
+                using var res = await _httpClient.PostAsync($"{_config.LocalNeuralEngineUrl.TrimEnd('/')}/remove", form, ct);
+                if (!res.IsSuccessStatusCode)
+                {
+                    var err = await res.Content.ReadAsStringAsync(ct);
+                    return Failed($"Neural Local ({chosenModel})", $"Motor neural retornou HTTP {(int)res.StatusCode}: {Truncate(err, 200)}");
+                }
+
+                var resolvedModel = res.Headers.TryGetValues("X-Neural-Model", out var vals)
+                    ? vals.FirstOrDefault() ?? chosenModel
+                    : chosenModel;
+
+                var pngBytes = await res.Content.ReadAsByteArrayAsync(ct);
+                byte[] finalBytes = pngBytes;
+
+                if (!string.IsNullOrWhiteSpace(backgroundColorHex) && Color.TryParseHex(backgroundColorHex.Trim(), out var fillColor))
+                {
+                    using var fg = Image.Load<Rgba32>(pngBytes);
+                    using var composed = new Image<Rgba32>(fg.Width, fg.Height, fillColor);
+                    composed.Mutate(c => c.DrawImage(fg, new Point(0, 0), 1f));
+                    using var ms = new MemoryStream();
+                    await composed.SaveAsPngAsync(ms, new PngEncoder { ColorType = PngColorType.RgbWithAlpha }, ct);
+                    finalBytes = ms.ToArray();
+                }
+
+                var (w, h) = GetDimensions(finalBytes);
+                return new AiEnhancementResult(
+                    Succeeded: true,
+                    OutputBytes: finalBytes,
+                    ContentType: "image/png",
+                    FileExtension: ".png",
+                    Format: ImageFormat.Png,
+                    Width: w,
+                    Height: h,
+                    ProviderUsed: $"IA Neural Local ({resolvedModel} · ONNX · Custo $0)",
+                    IsDevFallback: false,
+                    Note: string.IsNullOrWhiteSpace(backgroundColorHex)
+                        ? $"Recorte neural de alta precisão (PNG 100% translúcido) via modelo {resolvedModel}."
+                        : $"Recorte neural via {resolvedModel} aplicado sobre fundo {backgroundColorHex}.");
             }
-
-            var resolvedModel = res.Headers.TryGetValues("X-Neural-Model", out var vals)
-                ? vals.FirstOrDefault() ?? chosenModel
-                : chosenModel;
-
-            var pngBytes = await res.Content.ReadAsByteArrayAsync(ct);
-            byte[] finalBytes = pngBytes;
-
-            if (!string.IsNullOrWhiteSpace(backgroundColorHex) && Color.TryParseHex(backgroundColorHex.Trim(), out var fillColor))
+            catch (HttpRequestException) when (attempt < maxAttempts && !ct.IsCancellationRequested)
             {
-                using var fg = Image.Load<Rgba32>(pngBytes);
-                using var composed = new Image<Rgba32>(fg.Width, fg.Height, fillColor);
-                composed.Mutate(c => c.DrawImage(fg, new Point(0, 0), 1f));
-                using var ms = new MemoryStream();
-                await composed.SaveAsPngAsync(ms, new PngEncoder { ColorType = PngColorType.RgbWithAlpha }, ct);
-                finalBytes = ms.ToArray();
+                await Task.Delay(TimeSpan.FromSeconds(2), ct);
             }
-
-            var (w, h) = GetDimensions(finalBytes);
-            return new AiEnhancementResult(
-                Succeeded: true,
-                OutputBytes: finalBytes,
-                ContentType: "image/png",
-                FileExtension: ".png",
-                Format: ImageFormat.Png,
-                Width: w,
-                Height: h,
-                ProviderUsed: $"IA Neural Local ({resolvedModel} · ONNX · Custo $0)",
-                IsDevFallback: false,
-                Note: string.IsNullOrWhiteSpace(backgroundColorHex)
-                    ? $"Recorte neural de alta precisão (PNG 100% translúcido) via modelo {resolvedModel}."
-                    : $"Recorte neural via {resolvedModel} aplicado sobre fundo {backgroundColorHex}.");
+            catch (Exception ex)
+            {
+                return Failed($"Neural Local ({chosenModel})", $"Falha ao conectar no motor neural local: {ex.Message}");
+            }
         }
-        catch (Exception ex)
-        {
-            return Failed($"Neural Local ({chosenModel})", $"Falha ao conectar no motor neural local: {ex.Message}");
-        }
+        return Failed($"Neural Local ({chosenModel})", "Falha temporária ao conectar no motor neural local.");
     }
 
     // 4. Geração de Thumbnail a partir de Vídeo, Imagem ou Mesclagem (Base + Overlay Translúcido)
