@@ -367,11 +367,19 @@ using (var scope = app.Services.CreateScope())
     }
 }
 
-// Header de versionamento + Security Headers (OWASP Hardening) em todas as respostas da MainApi
+// Header de versionamento + UTF-8 global + Security Headers (OWASP Hardening) em todas as respostas da MainApi
 app.Use(async (ctx, next) =>
 {
     ctx.Response.OnStarting(() =>
     {
+        if (!string.IsNullOrWhiteSpace(ctx.Response.ContentType) &&
+            !ctx.Response.ContentType.Contains("charset=", StringComparison.OrdinalIgnoreCase) &&
+            (ctx.Response.ContentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase) ||
+             ctx.Response.ContentType.StartsWith("application/problem+json", StringComparison.OrdinalIgnoreCase) ||
+             ctx.Response.ContentType.StartsWith("text/", StringComparison.OrdinalIgnoreCase)))
+        {
+            ctx.Response.ContentType = $"{ctx.Response.ContentType}; charset=utf-8";
+        }
         ctx.Response.Headers["X-Api-Version"] = "1.0";
         ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
         ctx.Response.Headers["X-Frame-Options"] = "DENY";
