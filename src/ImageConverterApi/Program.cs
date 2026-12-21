@@ -6,9 +6,25 @@ using Aplication.Storage;
 using ImageConverterApi.Models;
 using ImageConverterApi.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
+
+const int MaxMultiFilesBatch = 30;
+const long MaxBatchUploadBytes = 150L * 1024 * 1024;
+
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.AddServerHeader = false;
+    options.Limits.MaxRequestBodySize = MaxBatchUploadBytes;
+});
+
+builder.Services.Configure<FormOptions>(options =>
+{
+    options.MultipartBodyLengthLimit = MaxBatchUploadBytes;
+    options.ValueCountLimit = 2048;
+});
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -78,12 +94,21 @@ builder.Services.AddAuthorization(options =>
 var startedAtUtc = DateTime.UtcNow;
 var app = builder.Build();
 
-// Versionamento v1 + header X-Api-Version antes do UseRouting
+// Versionamento v1 + header X-Api-Version + UTF-8 antes do UseRouting
 app.Use(async (ctx, next) =>
 {
     ctx.Response.OnStarting(() =>
     {
         ctx.Response.Headers["X-Api-Version"] = "1.0";
+        var ct = ctx.Response.ContentType;
+        if (!string.IsNullOrWhiteSpace(ct)
+            && !ct.Contains("charset=", StringComparison.OrdinalIgnoreCase)
+            && (ct.StartsWith("application/json", StringComparison.OrdinalIgnoreCase)
+                || ct.StartsWith("application/problem+json", StringComparison.OrdinalIgnoreCase)
+                || ct.StartsWith("text/", StringComparison.OrdinalIgnoreCase)))
+        {
+            ctx.Response.ContentType = $"{ct}; charset=utf-8";
+        }
         return Task.CompletedTask;
     });
     if (ctx.Request.Path.StartsWithSegments("/api/v1", out var remainder))
@@ -248,7 +273,7 @@ app.MapPost("/convert/batch", async (
     var items = new List<ConvertBatchItem>();
 
     using var zipStream = new MemoryStream();
-    using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create, leaveOpen: true))
+    using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create, leaveOpen: true, entryNameEncoding: Encoding.UTF8))
     {
         foreach (var fmt in formats)
         {
@@ -295,6 +320,121 @@ app.MapPost("/convert/batch", async (
         OriginalSizeBytes: file.Length,
         SourceWidth: srcW,
         SourceHeight: srcH,
+        ZipArchiveStorageKey: zipStored.StorageKey,
+        ZipArchiveDownloadUrl: $"/api/v1/files/{zipStored.StorageKey}",
+        ZipArchiveSizeBytes: zipBytes.Length,
+        StorageBucket: zipStored.BucketName,
+        StoredInCloudflareR2: zipStored.StoredInCloudflareR2,
+        ElapsedMs: sw.ElapsedMilliseconds,
+        Outputs: items));
+}).RequireAuthorization("media.write").DisableAntiforgery();
+
+// Conversão de múltiplos arquivos (até 30 por vez) direto para um único formato selecionado -> arquivo .ZIP final
+app.MapPost("/convert/multi-files", async (
+    HttpRequest req,
+    IImageFormatConverterService converter,
+    IObjectStorageService storage,
+    CancellationToken ct) =>
+{
+    if (!req.HasFormContentType)
+        return Results.BadRequest(new { message = "Envie os arquivos via multipart/form-data." });
+
+    var sw = Stopwatch.StartNew();
+    var form = await req.ReadFormAsync(ct);
+
+    var uploadedFiles = form.Files.Where(f => f.Length > 0).ToList();
+    if (uploadedFiles.Count == 0)
+        return Results.BadRequest(new { message = "Envie ao menos 1 imagem para conversão." });
+
+    if (uploadedFiles.Count > MaxMultiFilesBatch)
+        return Results.BadRequest(new { message = $"O limite máximo é de {MaxMultiFilesBatch} arquivos por conversão." });
+
+    var targetFormat = form["targetFormat"].ToString().Trim();
+    if (string.IsNullOrWhiteSpace(targetFormat))
+        return Results.BadRequest(new { message = "O campo 'targetFormat' é obrigatório (ex.: webp, png, jpg, avif, ico, bmp, gif, tiff, tga)." });
+
+    var quality = int.TryParse(form["quality"], out var q) ? q : 88;
+    int? resizeW = int.TryParse(form["resizeWidth"], out var rw) && rw > 0 ? rw : null;
+    int? resizeH = int.TryParse(form["resizeHeight"], out var rh) && rh > 0 ? rh : null;
+    var icoSizes = ParseIcoSizes(form["icoSizes"]);
+
+    var items = new List<ConvertMultiFileItem>(uploadedFiles.Count);
+    var usedEntryNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    string normalizedFormat = targetFormat.TrimStart('.').ToLowerInvariant();
+
+    using var zipStream = new MemoryStream();
+    using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create, leaveOpen: true, entryNameEncoding: Encoding.UTF8))
+    {
+        foreach (var file in uploadedFiles)
+        {
+            using var ms = new MemoryStream();
+            await file.CopyToAsync(ms, ct);
+            var sourceBytes = ms.ToArray();
+
+            int srcW;
+            int srcH;
+            try
+            {
+                (srcW, srcH) = converter.GetDimensions(sourceBytes);
+            }
+            catch (Exception)
+            {
+                return Results.BadRequest(new { message = $"Não foi possível ler a imagem '{file.FileName}'. Verifique se o arquivo é uma imagem válida." });
+            }
+
+            ConvertedImageOutput converted;
+            try
+            {
+                converted = await converter.ConvertAsync(sourceBytes, targetFormat, quality, resizeW, resizeH, icoSizes, ct);
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { message = ex.Message });
+            }
+
+            normalizedFormat = converted.TargetFormat;
+
+            var rawBaseName = Path.GetFileNameWithoutExtension(file.FileName);
+            if (string.IsNullOrWhiteSpace(rawBaseName)) rawBaseName = "imagem";
+            var candidateName = $"{rawBaseName}{converted.FileExtension}";
+            var suffix = 2;
+            while (!usedEntryNames.Add(candidateName))
+            {
+                candidateName = $"{rawBaseName}_{suffix}{converted.FileExtension}";
+                suffix++;
+            }
+
+            var entry = archive.CreateEntry(candidateName, CompressionLevel.Optimal);
+            await using (var entryStream = entry.Open())
+            {
+                await entryStream.WriteAsync(converted.Bytes, ct);
+            }
+
+            items.Add(new ConvertMultiFileItem(
+                OriginalFileName: file.FileName,
+                OutputFileName: candidateName,
+                TargetFormat: converted.TargetFormat,
+                ContentType: converted.ContentType,
+                SourceWidth: srcW,
+                SourceHeight: srcH,
+                OutputWidth: converted.Width,
+                OutputHeight: converted.Height,
+                OriginalSizeBytes: file.Length,
+                OutputSizeBytes: converted.Bytes.Length,
+                Note: converted.Note));
+        }
+    }
+
+    var zipBytes = zipStream.ToArray();
+    var zipFileName = $"myimgtools_{uploadedFiles.Count}_arquivos_{normalizedFormat}.zip";
+    var zipStored = await storage.SaveAsync("converted/multi", zipFileName, zipBytes, "application/zip", ct);
+
+    sw.Stop();
+
+    return Results.Ok(new ConvertMultiFilesResponse(
+        FileCount: items.Count,
+        TargetFormat: normalizedFormat,
+        ZipFileName: zipFileName,
         ZipArchiveStorageKey: zipStored.StorageKey,
         ZipArchiveDownloadUrl: $"/api/v1/files/{zipStored.StorageKey}",
         ZipArchiveSizeBytes: zipBytes.Length,

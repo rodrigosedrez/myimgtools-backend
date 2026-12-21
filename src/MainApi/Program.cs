@@ -12,13 +12,24 @@ using MainApi.Messaging;
 using MainApi.Security;
 using MainApi.Services;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Oculta o header "Server: Kestrel" para reduzir fingerprinting
-builder.WebHost.ConfigureKestrel(k => k.AddServerHeader = false);
+// Oculta o header "Server: Kestrel" para reduzir fingerprinting e suporta lotes de até 30 imagens (150 MB)
+const long MaxUploadBodyBytes = 150L * 1024 * 1024;
+builder.WebHost.ConfigureKestrel(k =>
+{
+    k.AddServerHeader = false;
+    k.Limits.MaxRequestBodySize = MaxUploadBodyBytes;
+});
+builder.Services.Configure<FormOptions>(o =>
+{
+    o.MultipartBodyLengthLimit = MaxUploadBodyBytes;
+    o.ValueCountLimit = 2048;
+});
 
 // Rate Limiting nativo por IP (proteção contra força bruta e abuso)
 builder.Services.AddRateLimiter(options =>

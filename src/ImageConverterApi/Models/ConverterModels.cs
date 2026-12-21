@@ -72,3 +72,28 @@ public sealed record ConvertBatchResponse(
     bool StoredInCloudflareR2,
     long ElapsedMs,
     IReadOnlyList<ConvertBatchItem> Outputs);
+
+public sealed record ConvertMultiFileItem(
+    string OriginalFileName,
+    string OutputFileName,
+    string TargetFormat,
+    string ContentType,
+    int SourceWidth,
+    int SourceHeight,
+    int OutputWidth,
+    int OutputHeight,
+    long OriginalSizeBytes,
+    long OutputSizeBytes,
+    string? Note);
+
+public sealed record ConvertMultiFilesResponse(
+    int FileCount,
+    string TargetFormat,
+    string ZipFileName,
+    string ZipArchiveStorageKey,
+    string ZipArchiveDownloadUrl,
+    long ZipArchiveSizeBytes,
+    string StorageBucket,
+    bool StoredInCloudflareR2,
+    long ElapsedMs,
+    IReadOnlyList<ConvertMultiFileItem> Outputs);
