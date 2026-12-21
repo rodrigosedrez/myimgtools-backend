@@ -206,94 +206,37 @@ public sealed partial class ThumbnailLayerPlannerService : IThumbnailLayerPlanne
         var height = Math.Clamp(request.Height <= 0 ? (isSubject ? 768 : 720) : request.Height, 256, 2048);
 
         var enrichedPrompt = isSubject
-            ? $"{prompt}, isolated centered subject on clean solid white background, studio photography, sharp focus, high detail"
-            : $"{prompt}, cinematic YouTube thumbnail background scene, dramatic lighting, ultra detailed, no text, no watermark";
+            ? $"{prompt}, isolated centered object on clean solid white background, crisp edges, high detail, studio lighting, faithful to prompt, no extra random elements, no text, no watermark"
+            : $"{prompt}, high quality visual background scene, clean balanced composition, faithful to prompt, no text, no watermark";
 
         byte[]? imageBytes = null;
-        string contentType = "image/webp";
+        string contentType = "image/png";
         string providerUsed = "Renderizador Procedural Local ($0)";
-        var requestedProvider = (request.ImageProvider ?? "auto").Trim().ToLowerInvariant();
+        var requestedProvider = (request.ImageProvider ?? "gemini").Trim().ToLowerInvariant();
         var qualityTier = (request.QualityTier ?? "draft").Trim().ToLowerInvariant();
 
-        // Roteamento inteligente de 2 camadas (estratégia de margem):
-        // - draft (Free / tentativas de teste): Cloudflare FLUX.1 [schnell] (~$0.003/img)
-        // - pro (Paid / arte final): fal.ai (FLUX.1 [dev], FLUX 1.1 Pro, Ideogram 2a Turbo, Recraft V3) com fallback automático para FLUX HQ 8 steps
-        if (requestedProvider == "auto" && qualityTier == "pro" && _runtimeConfig.FalAiConfigured)
+        // 0. Motor Principal Unificado (Fase de Teste): Google Gemini Image (entende PT/ES/EN nativamente)
+        if (_runtimeConfig.GeminiConfigured)
         {
-            requestedProvider = isSubject ? "fal-flux-dev" : "fal-ideogram";
-        }
-
-        // 0A. Motores Alta Qualidade via fal.ai (uma única FAL_API_KEY acessa FLUX dev/Pro, Ideogram 2a Turbo e Recraft V3)
-        if (requestedProvider.StartsWith("fal-", StringComparison.OrdinalIgnoreCase) && _runtimeConfig.FalAiConfigured)
-        {
-            var falResult = await TryGenerateWithFalAiAsync(requestedProvider, enrichedPrompt, width, height, cancellationToken);
-            if (falResult is not null)
+            var geminiResult = await TryGenerateWithGoogleGeminiAsync(enrichedPrompt, cancellationToken);
+            if (geminiResult is not null)
             {
-                imageBytes = falResult.Value.Bytes;
-                contentType = falResult.Value.ContentType;
-                providerUsed = falResult.Value.ProviderLabel;
+                imageBytes = geminiResult.Value.Bytes;
+                contentType = geminiResult.Value.ContentType;
+                providerUsed = geminiResult.Value.ProviderLabel;
             }
         }
 
-        // 0B. OpenAI Image (quando selecionado explicitamente e OPENAI_API_KEY configurada)
-        if (imageBytes is null && requestedProvider == "openai" && !string.IsNullOrWhiteSpace(_runtimeConfig.OpenAiApiKey))
+        // 1. Fallback automático: Cloudflare Workers AI (6-8 steps) caso GEMINI_API_KEY ainda não esteja preenchida
+        if (imageBytes is null && _cloudflareAi.IsConfigured)
         {
-            try
-            {
-                using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.openai.com/v1/images/generations");
-                req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _runtimeConfig.OpenAiApiKey);
-                var payload = new
-                {
-                    model = "dall-e-3",
-                    prompt = enrichedPrompt,
-                    n = 1,
-                    size = "1024x1024",
-                    response_format = "b64_json"
-                };
-                req.Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json");
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                cts.CancelAfter(TimeSpan.FromSeconds(45));
-                using var resp = await _httpClient.SendAsync(req, cts.Token);
-                if (resp.IsSuccessStatusCode)
-                {
-                    var rawJson = await resp.Content.ReadAsStringAsync(cts.Token);
-                    using var doc = System.Text.Json.JsonDocument.Parse(rawJson);
-                    var b64 = doc.RootElement.GetProperty("data")[0].GetProperty("b64_json").GetString();
-                    if (!string.IsNullOrWhiteSpace(b64))
-                    {
-                        imageBytes = Convert.FromBase64String(b64);
-                        contentType = "image/png";
-                        providerUsed = "OpenAI DALL-E 3 (Alta Qualidade)";
-                    }
-                }
-            }
-            catch
-            {
-                // segue para fallback abaixo
-            }
-        }
-
-        // 1. Cloudflare Workers AI (Rascunho econômico 4 steps ou fallback HQ 8 steps quando Pro sem FAL_API_KEY)
-        if (imageBytes is null && requestedProvider != "pollinations" && _cloudflareAi.IsConfigured)
-        {
-            var effectiveCfMode = requestedProvider;
-            if (effectiveCfMode.StartsWith("fal-", StringComparison.OrdinalIgnoreCase) || (effectiveCfMode == "auto" && qualityTier == "pro"))
-                effectiveCfMode = "cloudflare-flux-hq";
-
-            var (cfModelOverride, cfSteps, cfLabelSuffix) = effectiveCfMode switch
-            {
-                "cloudflare-flux-hq" => ((string?)null, 8, " [HQ 8 steps]"),
-                "cloudflare-sdxl" => ("@cf/stabilityai/stable-diffusion-xl-base-1.0", 8, " [SDXL Base]"),
-                "cloudflare-sdxl-lightning" => ("@cf/bytedance/stable-diffusion-xl-lightning", 4, " [SDXL Lightning]"),
-                _ => ((string?)null, 4, " [Rascunho 4 steps]")
-            };
-
-            var cfRes = await _cloudflareAi.GenerateImageAsync(enrichedPrompt, steps: cfSteps, cancellationToken, cfModelOverride);
+            var cfSteps = qualityTier == "pro" ? 8 : 6;
+            var cfRes = await _cloudflareAi.GenerateImageAsync(enrichedPrompt, steps: cfSteps, cancellationToken);
             if (cfRes.Succeeded && cfRes.ImageBytes is { Length: > 2048 })
             {
                 imageBytes = cfRes.ImageBytes;
                 contentType = cfRes.ContentType;
-                providerUsed = $"{cfRes.ProviderLabel}{cfLabelSuffix}";
+                providerUsed = $"{cfRes.ProviderLabel} [{cfSteps} steps]";
             }
         }
 
@@ -381,6 +324,82 @@ public sealed partial class ThumbnailLayerPlannerService : IThumbnailLayerPlanne
             Height: outH,
             SizeBytes: imageBytes.Length,
             ElapsedMs: sw.ElapsedMilliseconds);
+    }
+
+    private async Task<(byte[] Bytes, string ContentType, string ProviderLabel)?> TryGenerateWithGoogleGeminiAsync(
+        string prompt,
+        CancellationToken cancellationToken)
+    {
+        if (!_runtimeConfig.GeminiConfigured)
+            return null;
+
+        try
+        {
+            var model = string.IsNullOrWhiteSpace(_runtimeConfig.GeminiImageModel)
+                ? "gemini-2.5-flash-image"
+                : _runtimeConfig.GeminiImageModel.Trim();
+
+            var endpoint = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(model)}:generateContent?key={Uri.EscapeDataString(_runtimeConfig.GeminiApiKey)}";
+            var payload = new
+            {
+                contents = new[]
+                {
+                    new
+                    {
+                        parts = new object[]
+                        {
+                            new { text = prompt }
+                        }
+                    }
+                },
+                generationConfig = new
+                {
+                    responseModalities = new[] { "TEXT", "IMAGE" }
+                }
+            };
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, endpoint);
+            req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(50));
+
+            using var resp = await _httpClient.SendAsync(req, cts.Token);
+            if (!resp.IsSuccessStatusCode)
+                return null;
+
+            var rawJson = await resp.Content.ReadAsStringAsync(cts.Token);
+            using var doc = JsonDocument.Parse(rawJson);
+            if (!doc.RootElement.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0)
+                return null;
+
+            var parts = candidates[0].GetProperty("content").GetProperty("parts");
+            foreach (var part in parts.EnumerateArray())
+            {
+                if (part.TryGetProperty("inlineData", out var inlineData) || part.TryGetProperty("inline_data", out inlineData))
+                {
+                    var b64 = inlineData.TryGetProperty("data", out var dataEl) ? dataEl.GetString() : null;
+                    var mime = inlineData.TryGetProperty("mimeType", out var mEl)
+                        ? mEl.GetString()
+                        : inlineData.TryGetProperty("mime_type", out var m2El)
+                            ? m2El.GetString()
+                            : "image/png";
+
+                    if (!string.IsNullOrWhiteSpace(b64))
+                    {
+                        var bytes = Convert.FromBase64String(b64);
+                        if (bytes.Length > 2048)
+                            return (bytes, string.IsNullOrWhiteSpace(mime) ? "image/png" : mime, $"Google Gemini ({model})");
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // segue para fallback
+        }
+
+        return null;
     }
 
     private async Task<(byte[] Bytes, string ContentType, string ProviderLabel)?> TryGenerateWithFalAiAsync(
