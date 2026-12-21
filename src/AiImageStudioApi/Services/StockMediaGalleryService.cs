@@ -51,7 +51,8 @@ public interface IStockMediaGalleryService
         int perPage = 18,
         bool transparentOnly = false,
         string? lang = null,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        string? imageType = null);
 
     Task<StockGalleryImportResponse> ImportAsync(
         StockGalleryImportRequest request,
@@ -98,33 +99,52 @@ public sealed class StockMediaGalleryService : IStockMediaGalleryService
         int perPage = 18,
         bool transparentOnly = false,
         string? lang = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? imageType = null)
     {
         var q = (query ?? string.Empty).Trim();
         var safePage = Math.Clamp(page, 1, 50);
-        var safePerPage = Math.Clamp(perPage, 6, 30);
+        var safePerPage = Math.Clamp(perPage, 6, 40);
         var fallbackLang = NormalizePixabayLang(lang);
+        var normalizedType = (imageType ?? "all").Trim().ToLowerInvariant();
+        if (normalizedType is not ("all" or "photo" or "illustration" or "vector" or "elements"))
+            normalizedType = "all";
 
         // Filtro com IA: detecta o idioma real digitado e extrai palavras-chave limpas para a API
         var aiFilter = string.IsNullOrWhiteSpace(q)
             ? new AiQueryFilterResult(fallbackLang, "design", "design")
             : await DetectAndNormalizeWithAiAsync(q, fallbackLang, cancellationToken);
 
-        var cacheKey = $"pixabay|{aiFilter.DetectedLang}|{aiFilter.CleanQuery.ToLowerInvariant()}|{safePage}|{safePerPage}|{transparentOnly}";
+        var cacheKey = $"pixabay|{normalizedType}|{aiFilter.DetectedLang}|{aiFilter.CleanQuery.ToLowerInvariant()}|{safePage}|{safePerPage}|{transparentOnly}";
         if (_cache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAtUtc > DateTime.UtcNow)
         {
             return cached.Response with { FromCache = true };
         }
 
-        var result = await SearchPixabayAsync(aiFilter.CleanQuery, safePage, safePerPage, transparentOnly, aiFilter.DetectedLang, cancellationToken);
-
-        // Se o acervo no idioma detectado tiver poucos ou zero resultados, usa a tradução otimizada em inglês gerada pela IA
-        if (result.Configured && result.Items.Count < 3 && !string.IsNullOrWhiteSpace(aiFilter.EnglishQuery))
+        StockGallerySearchResponse result;
+        if (normalizedType == "elements")
         {
-            var enResult = await SearchPixabayAsync(aiFilter.EnglishQuery, safePage, safePerPage, transparentOnly, "en", cancellationToken);
-            if (enResult.Items.Count > result.Items.Count)
+            // Modo Elementos: busca simultaneamente Vetores + Ilustrações com fundo transparente na Pixabay
+            result = await SearchPixabayElementsAsync(aiFilter.CleanQuery, safePage, safePerPage, aiFilter.DetectedLang, cancellationToken);
+            if (result.Configured && result.Items.Count < 4 && !string.IsNullOrWhiteSpace(aiFilter.EnglishQuery))
             {
-                result = enResult;
+                var enResult = await SearchPixabayElementsAsync(aiFilter.EnglishQuery, safePage, safePerPage, "en", cancellationToken);
+                if (enResult.Items.Count > result.Items.Count)
+                    result = enResult;
+            }
+        }
+        else
+        {
+            result = await SearchPixabayAsync(aiFilter.CleanQuery, safePage, safePerPage, transparentOnly, aiFilter.DetectedLang, cancellationToken, normalizedType);
+
+            // Se o acervo no idioma detectado tiver poucos ou zero resultados, usa a tradução otimizada em inglês gerada pela IA
+            if (result.Configured && result.Items.Count < 3 && !string.IsNullOrWhiteSpace(aiFilter.EnglishQuery))
+            {
+                var enResult = await SearchPixabayAsync(aiFilter.EnglishQuery, safePage, safePerPage, transparentOnly, "en", cancellationToken, normalizedType);
+                if (enResult.Items.Count > result.Items.Count)
+                {
+                    result = enResult;
+                }
             }
         }
 
@@ -141,6 +161,55 @@ public sealed class StockMediaGalleryService : IStockMediaGalleryService
         }
 
         return result;
+    }
+
+    private async Task<StockGallerySearchResponse> SearchPixabayElementsAsync(
+        string query,
+        int page,
+        int perPage,
+        string lang,
+        CancellationToken cancellationToken)
+    {
+        var half = Math.Clamp((perPage + 1) / 2, 6, 24);
+        var vecTask = SearchPixabayAsync(query, page, half, transparentOnly: true, lang, cancellationToken, "vector");
+        var illTask = SearchPixabayAsync(query, page, half, transparentOnly: true, lang, cancellationToken, "illustration");
+        await Task.WhenAll(vecTask, illTask);
+
+        var vecRes = vecTask.Result;
+        var illRes = illTask.Result;
+        if (!vecRes.Configured && !illRes.Configured)
+            return vecRes;
+
+        var merged = new List<StockMediaItemDto>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in vecRes.Items.Concat(illRes.Items))
+        {
+            if (seen.Add(item.Id))
+                merged.Add(item);
+        }
+
+        // Fallback gentil para vetores/ilustrações sem colors=transparent se a busca específica retornar poucos resultados
+        if (merged.Count < 4)
+        {
+            var fbVec = await SearchPixabayAsync(query, page, half, transparentOnly: false, lang, cancellationToken, "vector");
+            var fbIll = await SearchPixabayAsync(query, page, half, transparentOnly: false, lang, cancellationToken, "illustration");
+            foreach (var item in fbVec.Items.Concat(fbIll.Items))
+            {
+                if (seen.Add(item.Id))
+                    merged.Add(item);
+            }
+        }
+
+        return new StockGallerySearchResponse(
+            Provider: "pixabay",
+            Configured: true,
+            Query: query,
+            Page: page,
+            PerPage: perPage,
+            TotalResults: Math.Max(vecRes.TotalResults + illRes.TotalResults, merged.Count),
+            FromCache: false,
+            Notice: merged.Count == 0 ? "Nenhum elemento encontrado para esta busca." : null,
+            Items: merged.Take(perPage).ToList());
     }
 
     private async Task<AiQueryFilterResult> DetectAndNormalizeWithAiAsync(
@@ -315,7 +384,8 @@ public sealed class StockMediaGalleryService : IStockMediaGalleryService
         int perPage,
         bool transparentOnly,
         string lang,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string imageType = "all")
     {
         if (!_config.PixabayConfigured)
         {
@@ -333,7 +403,8 @@ public sealed class StockMediaGalleryService : IStockMediaGalleryService
 
         var safeQ = string.IsNullOrWhiteSpace(query) ? "design" : query;
         var colorFilter = transparentOnly ? "&colors=transparent" : string.Empty;
-        var url = $"https://pixabay.com/api/?key={Uri.EscapeDataString(_config.PixabayApiKey)}&q={Uri.EscapeDataString(safeQ)}&lang={lang}&image_type=all&safesearch=true&page={page}&per_page={perPage}{colorFilter}";
+        var safeType = imageType is "photo" or "illustration" or "vector" ? imageType : "all";
+        var url = $"https://pixabay.com/api/?key={Uri.EscapeDataString(_config.PixabayApiKey)}&q={Uri.EscapeDataString(safeQ)}&lang={lang}&image_type={safeType}&safesearch=true&page={page}&per_page={perPage}{colorFilter}";
 
         try
         {

@@ -586,11 +586,13 @@ aiGroup.MapGet("/stock-gallery", async (
     int? perPage,
     bool? transparentOnly,
     string? lang,
+    string? imageType,
     IStockMediaGalleryService galleryService,
     IStockGalleryHealthMonitor healthMonitor,
     CancellationToken ct) =>
 {
-    if (!healthMonitor.GetSnapshot().Available)
+    var isElements = string.Equals(imageType, "elements", StringComparison.OrdinalIgnoreCase);
+    if (!isElements && !healthMonitor.GetSnapshot().Available)
     {
         return Results.Json(new { available = false, message = "Galeria temporariamente indisponível." }, statusCode: 503);
     }
@@ -601,7 +603,8 @@ aiGroup.MapGet("/stock-gallery", async (
         perPage ?? 18,
         transparentOnly ?? false,
         lang,
-        ct);
+        ct,
+        imageType);
     return Results.Ok(res);
 }).RequireAuthorization("media.read");
 
