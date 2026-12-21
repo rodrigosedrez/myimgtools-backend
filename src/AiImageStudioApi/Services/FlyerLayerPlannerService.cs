@@ -12,7 +12,7 @@ public sealed record FlyerPlanRequest(
     int Width = 1080,
     int Height = 1350,
     string Locale = "pt-BR",
-    string PlannerProvider = "openai"); // "openai" | "gemini" | "cloudflare" | "local"
+    string PlannerProvider = "gemini"); // "gemini" | "openai" | "cloudflare" | "local"
 
 public sealed record FlyerBackgroundSpec(
     string Prompt,
@@ -120,7 +120,7 @@ public sealed class FlyerLayerPlannerService : IFlyerLayerPlannerService
         var width = Math.Clamp(request.Width, 512, 2400);
         var height = Math.Clamp(request.Height, 512, 2400);
         var requested = string.IsNullOrWhiteSpace(request.PlannerProvider)
-            ? "openai"
+            ? "gemini"
             : request.PlannerProvider.Trim().ToLowerInvariant();
 
         var isImageEngineSelection = ImageEngineProviders.Contains(requested);
@@ -128,16 +128,10 @@ public sealed class FlyerLayerPlannerService : IFlyerLayerPlannerService
         ParsedFlyerBlueprint? blueprint = null;
         string plannerUsed = "Analisador Estruturado Local";
 
-        if (isImageEngineSelection)
+        // Prioriza Google Gemini (2.5 Flash) como motor principal de planejamento de camadas de Flyer
+        if (requested != "local")
         {
-            // Quando o usuário escolhe um motor de imagem (fal.ai / Cloudflare FLUX) no teste comparativo,
-            // usa o melhor LLM disponível para separar as camadas e gera o fundo no motor de imagem selecionado.
-            if (_config.OpenAiConfigured)
-            {
-                blueprint = await TryPlanWithOpenAiAsync(prompt, width, height, request.Locale, cancellationToken);
-                if (blueprint is not null) plannerUsed = $"OpenAI GPT ({_config.OpenAiModel})";
-            }
-            if (blueprint is null && _config.GeminiConfigured)
+            if (_config.GeminiConfigured)
             {
                 blueprint = await TryPlanWithGeminiAsync(prompt, width, height, request.Locale, cancellationToken);
                 if (blueprint is not null) plannerUsed = "Google Gemini 2.5 Flash";
@@ -147,29 +141,11 @@ public sealed class FlyerLayerPlannerService : IFlyerLayerPlannerService
                 blueprint = await TryPlanWithCloudflareLlmAsync(prompt, width, height, request.Locale, cancellationToken);
                 if (blueprint is not null) plannerUsed = "Cloudflare Workers AI (Llama 3.1)";
             }
-            if (blueprint is null)
+            if (blueprint is null && _config.OpenAiConfigured)
             {
-                blueprint = DecomposeFlyerLocally(prompt, width, height);
-                plannerUsed = "Analisador Estruturado Local";
+                blueprint = await TryPlanWithOpenAiAsync(prompt, width, height, request.Locale, cancellationToken);
+                if (blueprint is not null) plannerUsed = $"OpenAI GPT ({_config.OpenAiModel})";
             }
-        }
-        else if (requested == "openai" && _config.OpenAiConfigured)
-        {
-            blueprint = await TryPlanWithOpenAiAsync(prompt, width, height, request.Locale, cancellationToken);
-            if (blueprint is not null)
-                plannerUsed = $"OpenAI GPT ({_config.OpenAiModel})";
-        }
-        else if (requested == "gemini" && _config.GeminiConfigured)
-        {
-            blueprint = await TryPlanWithGeminiAsync(prompt, width, height, request.Locale, cancellationToken);
-            if (blueprint is not null)
-                plannerUsed = "Google Gemini 2.5 Flash";
-        }
-        else if (requested == "cloudflare" && !string.IsNullOrWhiteSpace(_config.CloudflareAiAccountId) && !string.IsNullOrWhiteSpace(_config.CloudflareAiApiToken))
-        {
-            blueprint = await TryPlanWithCloudflareLlmAsync(prompt, width, height, request.Locale, cancellationToken);
-            if (blueprint is not null)
-                plannerUsed = "Cloudflare Workers AI (Llama 3.1)";
         }
 
         if (blueprint is null)
@@ -180,14 +156,13 @@ public sealed class FlyerLayerPlannerService : IFlyerLayerPlannerService
                 : $"Analisador Estruturado Local (fallback de {requested.ToUpperInvariant()})";
         }
 
-        // Gera o fundo real do flyer: se um motor de imagem específico foi escolhido (fal.ai / Cloudflare HQ),
-        // delega ao gerador unificado; caso contrário usa Cloudflare FLUX.1 [schnell] (4 steps).
+        // Gera o fundo real do flyer priorizando Google Gemini via gerador unificado (com fallback automático para Cloudflare FLUX)
         string imgEngineUsed = "Motor Local";
         string bgStorageKey;
         string bgDownloadUrl;
         var bgPrompt = $"{blueprint.BackgroundPrompt}, clean commercial flyer background design, no text, no letters, no watermark, ample negative space for typography, studio lighting, ultra crisp";
 
-        if (isImageEngineSelection && _layerGenerator is not null)
+        if (_layerGenerator is not null)
         {
             var tier = requested == "cloudflare-flux" ? "draft" : "pro";
             var gen = await _layerGenerator.GenerateLayerImageAsync(
@@ -197,7 +172,7 @@ public sealed class FlyerLayerPlannerService : IFlyerLayerPlannerService
                     Width: width,
                     Height: height,
                     RemoveBackground: false,
-                    ImageProvider: requested,
+                    ImageProvider: "gemini",
                     QualityTier: tier),
                 cancellationToken);
             bgStorageKey = gen.StorageKey;
