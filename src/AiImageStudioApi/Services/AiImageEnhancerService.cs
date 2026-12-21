@@ -876,20 +876,8 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
         string bgProvider = string.Empty;
         bool isFallbackBg = false;
 
-        // ETAPA 2A: Cloudflare Workers AI (FLUX.1 [schnell] — principal gerador econômico)
-        if (_cloudflareAi is { IsConfigured: true })
-        {
-            var cfPrompt = $"Empty background scene for product photography: {contextPrompt.Trim()}. No main product in the center, realistic lighting, ultra detailed, no text, no watermark.";
-            var cfBg = await _cloudflareAi.GenerateImageAsync(cfPrompt, steps: 4, ct);
-            if (cfBg.Succeeded && cfBg.ImageBytes is { Length: > 0 })
-            {
-                generatedBgBytes = cfBg.ImageBytes;
-                bgProvider = $"BiRefNet ({chosenModel}) + {cfBg.ProviderLabel}";
-            }
-        }
-
-        // ETAPA 2B: Google Gemini gera o cenário de fundo vazio (preservando 100% do recorte BiRefNet por cima)
-        if (generatedBgBytes is null && _config.GeminiConfigured)
+        // ETAPA 2A: Google Gemini gera o cenário de fundo vazio (preservando 100% do recorte BiRefNet por cima)
+        if (_config.GeminiConfigured)
         {
             var geminiBg = await GenerateEmptyContextBackgroundWithGeminiAsync(contextPrompt, ct);
             if (geminiBg.Succeeded && geminiBg.OutputBytes is not null)
@@ -897,14 +885,17 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
                 generatedBgBytes = geminiBg.OutputBytes;
                 bgProvider = $"BiRefNet ({chosenModel}) + Google Gemini ({_config.GeminiImageModel})";
             }
-            else if (!allowDevFallback)
+        }
+
+        // ETAPA 2B: Fallback para Cloudflare Workers AI (FLUX.1 [schnell]) quando Gemini não estiver configurado ou falhar
+        if (generatedBgBytes is null && _cloudflareAi is { IsConfigured: true })
+        {
+            var cfPrompt = $"Empty background scene for product photography: {contextPrompt.Trim()}. No main product in the center, realistic lighting, ultra detailed, no text, no watermark.";
+            var cfBg = await _cloudflareAi.GenerateImageAsync(cfPrompt, steps: 4, ct);
+            if (cfBg.Succeeded && cfBg.ImageBytes is { Length: > 0 })
             {
-                return Failed("Google Gemini", geminiBg.ErrorMessage ?? "Falha ao gerar fundo contextual no Gemini.");
-            }
-            else
-            {
-                bgProvider = $"BiRefNet ({chosenModel}) + Cenário Contextual Local (Gemini indisponível)";
-                isFallbackBg = true;
+                generatedBgBytes = cfBg.ImageBytes;
+                bgProvider = $"BiRefNet ({chosenModel}) + {cfBg.ProviderLabel}";
             }
         }
         // ETAPA 2C: Photoroom API v2 (background.prompt)
