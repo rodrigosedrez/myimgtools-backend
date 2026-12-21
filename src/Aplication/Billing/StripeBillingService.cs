@@ -72,11 +72,11 @@ public sealed class StripeBillingService : IStripeBillingService
         var (ok, body) = await PostStripeCheckoutAsync(endpoint, formFields, cancellationToken);
 
         // Fallback automático: se algum método secundário (ex.: Pix) não estiver habilitado na conta Stripe,
-        // tenta novamente usando apenas cartão para garantir que o checkout sempre abra com sucesso.
-        if (!ok && offer.SupportedPaymentMethods.Length > 1)
+        // tenta novamente usando apenas os métodos padrão configurados no Dashboard Stripe.
+        if (!ok && offer.SupportedPaymentMethods.Length > 0)
         {
-            var cardOnlyOffer = offer with { SupportedPaymentMethods = ["card"] };
-            var fallbackFields = BuildCheckoutFormFields(userId, userEmail, cardOnlyOffer, mode, successUrl, cancelUrl);
+            var defaultMethodsOffer = offer with { SupportedPaymentMethods = [] };
+            var fallbackFields = BuildCheckoutFormFields(userId, userEmail, defaultMethodsOffer, mode, successUrl, cancelUrl);
             (ok, body) = await PostStripeCheckoutAsync(endpoint, fallbackFields, cancellationToken);
         }
 
@@ -181,7 +181,7 @@ public sealed class StripeBillingService : IStripeBillingService
 
         for (var i = 0; i < offer.SupportedPaymentMethods.Length; i++)
         {
-            fields.Add(new($"payment_method_types[{i}]", offer.SupportedPaymentMethods[i]));
+            fields.Add(new($"allowed_payment_method_types[{i}]", offer.SupportedPaymentMethods[i]));
         }
 
         return fields;

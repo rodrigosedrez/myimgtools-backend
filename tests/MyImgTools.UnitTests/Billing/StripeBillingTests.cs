@@ -91,8 +91,7 @@ public class StripeBillingTests
         Assert.Equal("Bearer", handler.LastRequest!.Headers.Authorization?.Scheme);
         Assert.Contains("currency", handler.LastFormBody!);
         Assert.Contains("brl", handler.LastFormBody!);
-        Assert.Contains("payment_method_types", handler.LastFormBody!);
-        Assert.DoesNotContain("allowed_payment_method_types", handler.LastFormBody!);
+        Assert.Contains("allowed_payment_method_types", handler.LastFormBody!);
         Assert.Contains("pix", handler.LastFormBody!);
         Assert.Contains(userId.ToString(), handler.LastFormBody!);
     }
