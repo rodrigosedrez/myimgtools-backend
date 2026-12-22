@@ -77,7 +77,38 @@ public sealed class ImageProcessingEngine : IImageProcessingEngine
             bgColor = Color.White;
         }
 
-        // 3. Aplica redimensionamento conforme CropMode
+        // 3. Aplica redimensionamento conforme CropMode ou PlacementAnchor (variações Banner / Vertical)
+        if (!string.IsNullOrWhiteSpace(spec.PlacementAnchor))
+        {
+            var anchor = spec.PlacementAnchor.Trim().ToLowerInvariant();
+            var fillColor = bgColor ?? SampleBorderColor(image);
+
+            // Reduz proporcionalmente para caber inteira dentro do quadro alvo sem cortar o produto
+            image.Mutate(ctx => ctx.Resize(new ResizeOptions
+            {
+                Size = new Size(spec.TargetWidth, spec.TargetHeight),
+                Mode = ResizeMode.Max,
+                Sampler = KnownResamplers.Lanczos3
+            }));
+
+            var posX = anchor switch
+            {
+                "left" => 0,
+                "right" => Math.Max(0, spec.TargetWidth - image.Width),
+                _ => Math.Max(0, (spec.TargetWidth - image.Width) / 2)
+            };
+            var posY = anchor switch
+            {
+                "top" => 0,
+                "bottom" => Math.Max(0, spec.TargetHeight - image.Height),
+                _ => Math.Max(0, (spec.TargetHeight - image.Height) / 2)
+            };
+
+            using var placed = new Image<Rgba32>(spec.TargetWidth, spec.TargetHeight, fillColor);
+            placed.Mutate(ctx => ctx.DrawImage(image, new Point(posX, posY), 1f));
+            return await EncodeOutputAsync(placed, spec.OutputFormat, quality, cancellationToken);
+        }
+
         var resizeMode = spec.CropMode switch
         {
             CropMode.Fit => ResizeMode.Pad,
@@ -104,8 +135,46 @@ public sealed class ImageProcessingEngine : IImageProcessingEngine
                 ctx.BackgroundColor(bgColor.Value);
         });
 
+        return await EncodeOutputAsync(image, spec.OutputFormat, quality, cancellationToken);
+    }
+
+    private static Color SampleBorderColor(Image<Rgba32> img)
+    {
+        long r = 0, g = 0, b = 0, count = 0;
+        var stepX = Math.Max(1, img.Width / 24);
+        var stepY = Math.Max(1, img.Height / 24);
+
+        img.ProcessPixelRows(accessor =>
+        {
+            for (var x = 0; x < accessor.Width; x += stepX)
+            {
+                var topPx = accessor.GetRowSpan(0)[x];
+                if (topPx.A > 20) { r += topPx.R; g += topPx.G; b += topPx.B; count++; }
+                var botPx = accessor.GetRowSpan(accessor.Height - 1)[x];
+                if (botPx.A > 20) { r += botPx.R; g += botPx.G; b += botPx.B; count++; }
+            }
+            for (var y = 0; y < accessor.Height; y += stepY)
+            {
+                var row = accessor.GetRowSpan(y);
+                var lPx = row[0];
+                if (lPx.A > 20) { r += lPx.R; g += lPx.G; b += lPx.B; count++; }
+                var rPx = row[accessor.Width - 1];
+                if (rPx.A > 20) { r += rPx.R; g += rPx.G; b += rPx.B; count++; }
+            }
+        });
+
+        if (count == 0) return Color.White;
+        return new Color(new Rgba32((byte)(r / count), (byte)(g / count), (byte)(b / count), 255));
+    }
+
+    private async Task<ImageTransformOutput> EncodeOutputAsync(
+        Image<Rgba32> image,
+        ImageFormat outputFormat,
+        int quality,
+        CancellationToken cancellationToken)
+    {
         // 4. Codifica no formato alvo (WebP, Jpeg, Png ou Avif via FFmpeg)
-        if (spec.OutputFormat == ImageFormat.Avif)
+        if (outputFormat == ImageFormat.Avif)
         {
             using var pngMs = new MemoryStream();
             await image.SaveAsPngAsync(pngMs, cancellationToken);
@@ -136,7 +205,7 @@ public sealed class ImageProcessingEngine : IImageProcessingEngine
         }
 
         using var outMs = new MemoryStream();
-        switch (spec.OutputFormat)
+        switch (outputFormat)
         {
             case ImageFormat.Jpeg:
                 await image.SaveAsJpegAsync(outMs, new JpegEncoder { Quality = quality }, cancellationToken);

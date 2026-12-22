@@ -15,7 +15,8 @@ public sealed record ImageTransformSpec(
     EcommercePlatform Platform = EcommercePlatform.Custom,
     PresetImageType ImageType = PresetImageType.ProductMain,
     Guid? PlatformPresetId = null,
-    bool IsThumbnail = false);
+    bool IsThumbnail = false,
+    string? PlacementAnchor = null);
 
 public sealed record ImageTransformOutput(
     byte[] Bytes,
@@ -86,3 +87,8 @@ public sealed record EdgeCropResponse(
     string StorageBucket,
     bool StoredInCloudflareR2,
     string? Note = null);
+
+public sealed record FilterZipRequest(
+    string ZipStorageKey,
+    List<string>? SelectedFileNames,
+    string? OutputFileName = null);

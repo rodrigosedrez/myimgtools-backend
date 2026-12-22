@@ -231,20 +231,95 @@ async Task<IResult> HandleProcessPortal(
     if (presets.Count == 0)
         return Results.NotFound(new { message = $"Nenhum preset encontrado na MainApi para o portal '{portalName}'." });
 
-    var specs = presets.Select(p => new ImageTransformSpec(
-        Label: p.Name,
-        TargetWidth: p.TargetDimensions.Width,
-        TargetHeight: p.TargetDimensions.Height,
-        OutputFormat: p.OutputFormat,
-        Quality: p.Quality,
-        CropMode: cropMode,
-        CustomCropArea: customCrop,
-        BackgroundColorHex: p.BackgroundColorHex,
-        Platform: p.Platform,
-        ImageType: p.ImageType,
-        PlatformPresetId: p.Id,
-        IsThumbnail: p.ImageType is PresetImageType.Thumbnail or PresetImageType.VideoCover
-    )).ToList();
+    var specs = new List<ImageTransformSpec>();
+    foreach (var p in presets)
+    {
+        var nameLow = (p.Name ?? string.Empty).ToLowerInvariant();
+        var w = p.TargetDimensions.Width;
+        var h = p.TargetDimensions.Height;
+
+        var isVerticalOrVideoCover =
+            p.ImageType == PresetImageType.VideoCover
+            || nameLow.Contains("capa")
+            || nameLow.Contains("video")
+            || nameLow.Contains("vídeo")
+            || nameLow.Contains("reel")
+            || nameLow.Contains("tiktok")
+            || nameLow.Contains("story")
+            || nameLow.Contains("stories")
+            || nameLow.Contains("celular")
+            || nameLow.Contains("mobile")
+            || nameLow.Contains("vertical")
+            || (h > w * 1.15);
+
+        var isBanner =
+            !isVerticalOrVideoCover && (
+                p.ImageType.ToString().Contains("Banner", StringComparison.OrdinalIgnoreCase)
+                || nameLow.Contains("banner")
+                || nameLow.Contains("vitrine")
+                || nameLow.Contains("header")
+                || nameLow.Contains("faixa")
+                || (w > h * 1.35));
+
+        if (isVerticalOrVideoCover)
+        {
+            var verticalPositions = new[] { ("Topo", "Top"), ("Meio", "Middle"), ("Baixo", "Bottom") };
+            foreach (var (ptLabel, anchor) in verticalPositions)
+            {
+                specs.Add(new ImageTransformSpec(
+                    Label: $"{p.Name} ({ptLabel})",
+                    TargetWidth: w,
+                    TargetHeight: h,
+                    OutputFormat: p.OutputFormat,
+                    Quality: p.Quality,
+                    CropMode: CropMode.Fit,
+                    CustomCropArea: customCrop,
+                    BackgroundColorHex: p.BackgroundColorHex,
+                    Platform: p.Platform,
+                    ImageType: p.ImageType,
+                    PlatformPresetId: p.Id,
+                    IsThumbnail: p.ImageType is PresetImageType.Thumbnail or PresetImageType.VideoCover,
+                    PlacementAnchor: anchor));
+            }
+        }
+        else if (isBanner)
+        {
+            var bannerPositions = new[] { ("Esquerda", "Left"), ("Centro", "Center"), ("Direita", "Right") };
+            foreach (var (ptLabel, anchor) in bannerPositions)
+            {
+                specs.Add(new ImageTransformSpec(
+                    Label: $"{p.Name} ({ptLabel})",
+                    TargetWidth: w,
+                    TargetHeight: h,
+                    OutputFormat: p.OutputFormat,
+                    Quality: p.Quality,
+                    CropMode: CropMode.Fit,
+                    CustomCropArea: customCrop,
+                    BackgroundColorHex: p.BackgroundColorHex,
+                    Platform: p.Platform,
+                    ImageType: p.ImageType,
+                    PlatformPresetId: p.Id,
+                    IsThumbnail: false,
+                    PlacementAnchor: anchor));
+            }
+        }
+        else
+        {
+            specs.Add(new ImageTransformSpec(
+                Label: p.Name,
+                TargetWidth: w,
+                TargetHeight: h,
+                OutputFormat: p.OutputFormat,
+                Quality: p.Quality,
+                CropMode: cropMode,
+                CustomCropArea: customCrop,
+                BackgroundColorHex: p.BackgroundColorHex,
+                Platform: p.Platform,
+                ImageType: p.ImageType,
+                PlatformPresetId: p.Id,
+                IsThumbnail: p.ImageType is PresetImageType.Thumbnail or PresetImageType.VideoCover));
+        }
+    }
 
     var result = await ExecuteProcessingBatchAsync(
         file, specs, portalName, cropMode, customCrop, videoTimestamp, syncMainApi, token,
@@ -379,6 +454,48 @@ async Task<IResult> HandleEdgeCrop(
 app.MapPost("/api/v1/crop", HandleEdgeCrop).RequireAuthorization("media.write").DisableAntiforgery();
 app.MapPost("/crop", HandleEdgeCrop).RequireAuthorization("media.write").DisableAntiforgery();
 
+// Filtra um pacote ZIP já gerado no R2 para baixar apenas as imagens selecionadas pelo usuário
+app.MapPost("/api/v1/bundles/filter-zip", async (
+    HttpRequest req,
+    IObjectStorageService storage,
+    CancellationToken ct) =>
+{
+    var body = await req.ReadFromJsonAsync<FilterZipRequest>(ct);
+    if (body is null || string.IsNullOrWhiteSpace(body.ZipStorageKey))
+        return Results.BadRequest(new { message = "zipStorageKey é obrigatório." });
+
+    var sourceZip = await storage.ReadAsync(body.ZipStorageKey, ct);
+    if (sourceZip is null)
+        return Results.NotFound(new { message = "Pacote ZIP original não encontrado." });
+
+    var selectedSet = (body.SelectedFileNames ?? [])
+        .Where(n => !string.IsNullOrWhiteSpace(n))
+        .Select(n => n.Trim())
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    if (selectedSet.Count == 0)
+        return Results.File(sourceZip.Value.Bytes, "application/zip", body.OutputFileName ?? "pack_completo.zip");
+
+    using var srcMs = new MemoryStream(sourceZip.Value.Bytes);
+    using var srcArchive = new ZipArchive(srcMs, ZipArchiveMode.Read);
+    using var outMs = new MemoryStream();
+    using (var dstArchive = new ZipArchive(outMs, ZipArchiveMode.Create, leaveOpen: true))
+    {
+        foreach (var entry in srcArchive.Entries)
+        {
+            if (selectedSet.Contains(entry.FullName) || selectedSet.Contains(entry.Name))
+            {
+                var newEntry = dstArchive.CreateEntry(entry.FullName, CompressionLevel.Optimal);
+                await using var inStream = entry.Open();
+                await using var outStream = newEntry.Open();
+                await inStream.CopyToAsync(outStream, ct);
+            }
+        }
+    }
+
+    return Results.File(outMs.ToArray(), "application/zip", body.OutputFileName ?? "pack_selecionados.zip");
+}).RequireAuthorization("media.read");
+
 app.Run();
 
 static async Task<MediaProcessBatchResponse> ExecuteProcessingBatchAsync(
@@ -481,7 +598,8 @@ static async Task<MediaProcessBatchResponse> ExecuteProcessingBatchAsync(
             foreach (var spec in specs)
             {
                 var transformed = await engine.ProcessImageAsync(sourceImageBytes, spec, ct);
-                var rawOutName = $"{baseName}_{spec.ImageType}_{transformed.Width}x{transformed.Height}{transformed.FileExtension}";
+                var anchorTag = string.IsNullOrWhiteSpace(spec.PlacementAnchor) ? string.Empty : $"_{spec.PlacementAnchor}";
+                var rawOutName = $"{baseName}_{spec.ImageType}{anchorTag}_{transformed.Width}x{transformed.Height}{transformed.FileExtension}";
                 var outFileName = usedNames.Add(rawOutName)
                     ? rawOutName
                     : $"{baseName}_{spec.ImageType}_{transformed.Width}x{transformed.Height}_{Guid.NewGuid().ToString("N")[..6]}{transformed.FileExtension}";
