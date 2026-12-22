@@ -24,7 +24,8 @@ public interface IAiImageEnhancerService
         bool allowDevFallback,
         int tolerance = 38,
         string? neuralModel = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        string? preferredProvider = null);
 
     Task<AiEnhancementResult> CreateThumbnailAsync(
         byte[] baseImageBytes,
@@ -39,7 +40,8 @@ public interface IAiImageEnhancerService
         int tolerance,
         bool allowDevFallback,
         string? neuralModel = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        string? preferredBgProvider = null);
 
     Task<AiEnhancementResult> UpscaleAsync(
         byte[] sourceBytes,
@@ -171,7 +173,7 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
         return sourceBytes;
     }
 
-    // 1. Remoção de Fundo Híbrida: Photoroom (Cloud Pro) -> Neural Local rembg ONNX (Custo $0) -> Fallback Local
+    // 1. Remoção de Fundo Multi-IA (controlada em tempo real pelo menu Configurações do Admin)
     public async Task<AiEnhancementResult> RemoveBackgroundAsync(
         byte[] sourceBytes,
         string fileName,
@@ -180,29 +182,84 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
         bool allowDevFallback,
         int tolerance = 38,
         string? neuralModel = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? preferredProvider = null)
     {
-        if (!_config.PhotoroomConfigured)
+        var provider = (preferredProvider ?? string.Empty).Trim().ToLowerInvariant();
+
+        // Mapeamento direto da IA selecionada pelo Administrador
+        AiEnhancementResult? primaryResult = provider switch
         {
-            // Arquitetura Híbrida: usa motor neural local real (BiRefNet / IS-Net via rembg ONNX) se configurado
+            "isnet-local" => _config.LocalNeuralConfigured
+                ? await RemoveBackgroundWithLocalNeuralEngineAsync(sourceBytes, fileName, backgroundColorHex, "isnet-general-use", ct)
+                : Failed("IS-Net Neural Local", "Motor neural local não configurado."),
+            "birefnet-local" => _config.LocalNeuralConfigured
+                ? await RemoveBackgroundWithLocalNeuralEngineAsync(sourceBytes, fileName, backgroundColorHex, "birefnet-general-lite", ct)
+                : Failed("BiRefNet Lite Local", "Motor neural local não configurado."),
+            "u2net-local" => _config.LocalNeuralConfigured
+                ? await RemoveBackgroundWithLocalNeuralEngineAsync(sourceBytes, fileName, backgroundColorHex, "u2net", ct)
+                : Failed("U²-Net Neural Local", "Motor neural local não configurado."),
+            "silueta-local" => _config.LocalNeuralConfigured
+                ? await RemoveBackgroundWithLocalNeuralEngineAsync(sourceBytes, fileName, backgroundColorHex, "silueta", ct)
+                : Failed("Silueta Neural Local", "Motor neural local não configurado."),
+            "u2netp-local" => _config.LocalNeuralConfigured
+                ? await RemoveBackgroundWithLocalNeuralEngineAsync(sourceBytes, fileName, backgroundColorHex, "u2netp", ct)
+                : Failed("U²-Netp Neural Local", "Motor neural local não configurado."),
+            "fal-birefnet" => await RemoveBackgroundWithFalBiRefNetAsync(sourceBytes, fileName, backgroundColorHex, ct),
+            "google-gemini-bg" => await RemoveBackgroundWithGeminiAsync(sourceBytes, fileName, backgroundColorHex, ct),
+            "photoroom-v2" => await RemoveBackgroundWithPhotoroomAsync(sourceBytes, fileName, backgroundColorHex, addStudioShadow, ct),
+            _ => null
+        };
+
+        if (primaryResult is { Succeeded: true })
+            return primaryResult;
+
+        // Se nenhum provedor explícito foi passado, usa a ordem padrão estável: Photoroom (se configurado) -> IS-Net/model local
+        if (primaryResult is null)
+        {
+            if (_config.PhotoroomConfigured)
+            {
+                var pr = await RemoveBackgroundWithPhotoroomAsync(sourceBytes, fileName, backgroundColorHex, addStudioShadow, ct);
+                if (pr.Succeeded) return pr;
+            }
+
             if (_config.LocalNeuralConfigured)
             {
+                var defaultModel = string.IsNullOrWhiteSpace(neuralModel) ? "isnet-general-use" : neuralModel;
                 var neuralResult = await RemoveBackgroundWithLocalNeuralEngineAsync(
-                    sourceBytes, fileName, backgroundColorHex, neuralModel, ct);
+                    sourceBytes, fileName, backgroundColorHex, defaultModel, ct);
                 if (neuralResult.Succeeded)
                     return neuralResult;
-
-                if (!allowDevFallback)
-                    return neuralResult;
+                primaryResult = neuralResult;
             }
-
-            if (!allowDevFallback)
-            {
-                return Failed("Motor de Remoção de Fundo", "Nenhuma chave Photoroom configurada e o motor neural local não está disponível.");
-            }
-
-            return await RemoveBackgroundTransparentLocalAsync(sourceBytes, backgroundColorHex, tolerance, ct);
         }
+        else if (allowDevFallback && _config.LocalNeuralConfigured && provider != "isnet-local")
+        {
+            // Se a IA escolhida falhou (ex.: chave ausente ou timeout), faz fallback automático seguro para IS-Net Local
+            var fallbackNeural = await RemoveBackgroundWithLocalNeuralEngineAsync(
+                sourceBytes, fileName, backgroundColorHex, "isnet-general-use", ct);
+            if (fallbackNeural.Succeeded)
+                return fallbackNeural with
+                {
+                    Note = $"{fallbackNeural.Note} (Fallback automático: {primaryResult.ProviderUsed} indisponível: {primaryResult.ErrorMessage})"
+                };
+        }
+
+        if (!allowDevFallback)
+            return primaryResult ?? Failed("Motor de Remoção de Fundo", "Nenhum provedor de remoção de fundo disponível.");
+
+        return await RemoveBackgroundTransparentLocalAsync(sourceBytes, backgroundColorHex, tolerance, ct);
+    }
+
+    private async Task<AiEnhancementResult> RemoveBackgroundWithPhotoroomAsync(
+        byte[] sourceBytes,
+        string fileName,
+        string? backgroundColorHex,
+        bool addStudioShadow,
+        CancellationToken ct)
+    {
+        if (!_config.PhotoroomConfigured)
+            return Failed("Photoroom API v2", "Chave PHOTOROOM_API_KEY não configurada no servidor.");
 
         try
         {
@@ -228,7 +285,7 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
             if (!res.IsSuccessStatusCode)
             {
                 var err = await res.Content.ReadAsStringAsync(ct);
-                return Failed("Photoroom API", $"Photoroom retornou HTTP {(int)res.StatusCode}: {Truncate(err, 220)}");
+                return Failed("Photoroom API v2", $"Photoroom retornou HTTP {(int)res.StatusCode}: {Truncate(err, 220)}");
             }
 
             var outBytes = await res.Content.ReadAsByteArrayAsync(ct);
@@ -250,7 +307,156 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
         }
         catch (Exception ex)
         {
-            return Failed("Photoroom API", $"Erro ao chamar Photoroom API: {ex.Message}");
+            return Failed("Photoroom API v2", $"Erro ao chamar Photoroom API: {ex.Message}");
+        }
+    }
+
+    private async Task<AiEnhancementResult> RemoveBackgroundWithFalBiRefNetAsync(
+        byte[] sourceBytes,
+        string fileName,
+        string? backgroundColorHex,
+        CancellationToken ct)
+    {
+        if (!_config.FalAiConfigured)
+            return Failed("fal.ai BiRefNet GPU Pro", "Chave FAL_AI_API_KEY não configurada no servidor.");
+
+        try
+        {
+            var dataUri = $"data:image/png;base64,{Convert.ToBase64String(sourceBytes)}";
+            var payload = new
+            {
+                image_url = dataUri,
+                model = "General Use (Light)",
+                operating_resolution = "1024x1024",
+                output_format = "png"
+            };
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, "https://fal.run/fal-ai/birefnet")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+            };
+            req.Headers.TryAddWithoutValidation("Authorization", $"Key {_config.FalAiApiKey}");
+
+            using var res = await _httpClient.SendAsync(req, ct);
+            var rawJson = await res.Content.ReadAsStringAsync(ct);
+            if (!res.IsSuccessStatusCode)
+                return Failed("fal.ai BiRefNet GPU Pro", $"fal.ai retornou HTTP {(int)res.StatusCode}: {Truncate(rawJson, 200)}");
+
+            using var doc = JsonDocument.Parse(rawJson);
+            string? outUrl = null;
+            if (doc.RootElement.TryGetProperty("image", out var imgEl) && imgEl.TryGetProperty("url", out var urlEl))
+                outUrl = urlEl.GetString();
+
+            if (string.IsNullOrWhiteSpace(outUrl))
+                return Failed("fal.ai BiRefNet GPU Pro", "fal.ai não retornou URL da imagem recortada.");
+
+            var pngBytes = await _httpClient.GetByteArrayAsync(outUrl, ct);
+            byte[] finalBytes = pngBytes;
+
+            if (!string.IsNullOrWhiteSpace(backgroundColorHex) && Color.TryParseHex(backgroundColorHex.Trim(), out var fillColor))
+            {
+                using var fg = Image.Load<Rgba32>(pngBytes);
+                using var composed = new Image<Rgba32>(fg.Width, fg.Height, fillColor);
+                composed.Mutate(c => c.DrawImage(fg, new Point(0, 0), 1f));
+                using var ms = new MemoryStream();
+                await composed.SaveAsPngAsync(ms, new PngEncoder { ColorType = PngColorType.RgbWithAlpha }, ct);
+                finalBytes = ms.ToArray();
+            }
+
+            var (w, h) = GetDimensions(finalBytes);
+            return new AiEnhancementResult(
+                Succeeded: true,
+                OutputBytes: finalBytes,
+                ContentType: "image/png",
+                FileExtension: ".png",
+                Format: ImageFormat.Png,
+                Width: w,
+                Height: h,
+                ProviderUsed: "fal.ai BiRefNet GPU Pro (Nuvem)",
+                IsDevFallback: false,
+                Note: string.IsNullOrWhiteSpace(backgroundColorHex)
+                    ? "Recorte de alta precisão (PNG transparente) gerado via fal.ai BiRefNet GPU."
+                    : $"Recorte via fal.ai BiRefNet GPU aplicado sobre fundo {backgroundColorHex}.");
+        }
+        catch (Exception ex)
+        {
+            return Failed("fal.ai BiRefNet GPU Pro", $"Erro ao chamar fal.ai BiRefNet: {ex.Message}");
+        }
+    }
+
+    private async Task<AiEnhancementResult> RemoveBackgroundWithGeminiAsync(
+        byte[] sourceBytes,
+        string fileName,
+        string? backgroundColorHex,
+        CancellationToken ct)
+    {
+        if (!_config.GeminiConfigured)
+            return Failed("Google Gemini Image", "Chave GEMINI_API_KEY não configurada no servidor.");
+
+        try
+        {
+            var isSolidTarget = !string.IsNullOrWhiteSpace(backgroundColorHex);
+            var targetBgDesc = isSolidTarget
+                ? $"solid flat {backgroundColorHex} color"
+                : "solid pure bright chroma-key green (#00FF00) with zero gradients, zero shadows, and zero artifacts";
+
+            var prompt =
+                $"Keep the exact main foreground subject from this image completely untouched (preserve every detail, text, colors, face, and proportions). " +
+                $"Completely remove the entire original background and replace it with a uniform {targetBgDesc}.";
+
+            var geminiRes = await EditWithPromptAsync(sourceBytes, "image/png", prompt, allowDevFallback: false, ct);
+            if (!geminiRes.Succeeded || geminiRes.OutputBytes is null)
+                return Failed("Google Gemini Image", geminiRes.ErrorMessage ?? "Gemini não retornou imagem.");
+
+            byte[] finalBytes = geminiRes.OutputBytes;
+            if (!isSolidTarget)
+            {
+                // Converte o fundo verde chroma-key (#00FF00) gerado pelo Gemini em transparência Alpha=0 real
+                using var img = Image.Load<Rgba32>(geminiRes.OutputBytes);
+                img.ProcessPixelRows(accessor =>
+                {
+                    for (var y = 0; y < accessor.Height; y++)
+                    {
+                        var row = accessor.GetRowSpan(y);
+                        for (var x = 0; x < row.Length; x++)
+                        {
+                            var p = row[x];
+                            var greenDominance = p.G - Math.Max(p.R, p.B);
+                            if (p.G > 140 && greenDominance > 55)
+                            {
+                                row[x] = new Rgba32(0, 0, 0, 0);
+                            }
+                            else if (p.G > 110 && greenDominance > 25)
+                            {
+                                var alpha = (byte)Math.Clamp(255 - ((greenDominance - 25) * 255 / 30), 0, 255);
+                                row[x] = new Rgba32(p.R, Math.Min(p.G, Math.Max(p.R, p.B)), p.B, alpha);
+                            }
+                        }
+                    }
+                });
+                using var ms = new MemoryStream();
+                await img.SaveAsPngAsync(ms, new PngEncoder { ColorType = PngColorType.RgbWithAlpha }, ct);
+                finalBytes = ms.ToArray();
+            }
+
+            var (w, h) = GetDimensions(finalBytes);
+            return new AiEnhancementResult(
+                Succeeded: true,
+                OutputBytes: finalBytes,
+                ContentType: "image/png",
+                FileExtension: ".png",
+                Format: ImageFormat.Png,
+                Width: w,
+                Height: h,
+                ProviderUsed: $"Google Gemini Image ({_config.GeminiImageModel})",
+                IsDevFallback: false,
+                Note: isSolidTarget
+                    ? $"Fundo removido e preenchido com {backgroundColorHex} via Google Gemini Image."
+                    : "Fundo removido com transparência via Google Gemini Image.");
+        }
+        catch (Exception ex)
+        {
+            return Failed("Google Gemini Image", $"Erro ao remover fundo com Gemini: {ex.Message}");
         }
     }
 
@@ -338,7 +544,8 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
         int tolerance,
         bool allowDevFallback,
         string? neuralModel = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? preferredBgProvider = null)
     {
         var targetW = Math.Clamp(width, 100, 4096);
         var targetH = Math.Clamp(height, 100, 4096);
@@ -370,7 +577,8 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
                     allowDevFallback: allowDevFallback,
                     tolerance: tolerance,
                     neuralModel: neuralModel,
-                    ct: ct);
+                    ct: ct,
+                    preferredProvider: preferredBgProvider);
 
                 if (bgRemoved.Succeeded && bgRemoved.OutputBytes is not null)
                 {

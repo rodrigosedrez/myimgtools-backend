@@ -18,17 +18,20 @@ public class GatewayController : ControllerBase
     private readonly GatewayOptions _options;
     private readonly IRedisCacheService _cache;
     private readonly IRabbitMqJobQueueService _rabbitMq;
+    private readonly IPortalAdminSettingsService? _adminSettings;
 
     public GatewayController(
         IHttpClientFactory httpClientFactory,
         IOptions<GatewayOptions> options,
         IRedisCacheService cache,
-        IRabbitMqJobQueueService rabbitMq)
+        IRabbitMqJobQueueService rabbitMq,
+        IPortalAdminSettingsService? adminSettings = null)
     {
         _httpClientFactory = httpClientFactory;
         _options = options.Value;
         _cache = cache;
         _rabbitMq = rabbitMq;
+        _adminSettings = adminSettings;
     }
 
     // Health público mínimo (não expõe topologia interna, buckets nem portas)
@@ -142,6 +145,25 @@ public class GatewayController : ControllerBase
 
         if (Request.Headers.TryGetValue("Accept", out var accept))
             upstreamReq.Headers.TryAddWithoutValidation("Accept", accept.ToArray());
+
+        // Encaminha as IAs configuradas pelo Administrador em tempo real para o AiImageStudioApi
+        if (_adminSettings is not null &&
+            string.Equals(baseUrl, _options.AiImageStudioBaseUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            var ai = _adminSettings.GetCurrent().AiAssignments;
+            if (ai.TryGetValue("background_removal", out var bgAi) && !string.IsNullOrWhiteSpace(bgAi))
+                upstreamReq.Headers.TryAddWithoutValidation("X-Portal-Ai-BgRemoval", bgAi);
+            if (ai.TryGetValue("image_generation", out var imgAi) && !string.IsNullOrWhiteSpace(imgAi))
+                upstreamReq.Headers.TryAddWithoutValidation("X-Portal-Ai-Image", imgAi);
+            if (ai.TryGetValue("contextual_scene", out var sceneAi) && !string.IsNullOrWhiteSpace(sceneAi))
+                upstreamReq.Headers.TryAddWithoutValidation("X-Portal-Ai-Scene", sceneAi);
+            if (ai.TryGetValue("flyer_planning", out var flyerAi) && !string.IsNullOrWhiteSpace(flyerAi))
+                upstreamReq.Headers.TryAddWithoutValidation("X-Portal-Ai-FlyerPlan", flyerAi);
+            if (ai.TryGetValue("audio_tts", out var ttsAi) && !string.IsNullOrWhiteSpace(ttsAi))
+                upstreamReq.Headers.TryAddWithoutValidation("X-Portal-Ai-Tts", ttsAi);
+            if (ai.TryGetValue("video_generation", out var vidAi) && !string.IsNullOrWhiteSpace(vidAi))
+                upstreamReq.Headers.TryAddWithoutValidation("X-Portal-Ai-Video", vidAi);
+        }
 
         if (Request.HasFormContentType)
         {

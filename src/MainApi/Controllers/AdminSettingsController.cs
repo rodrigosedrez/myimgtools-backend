@@ -96,10 +96,15 @@ public sealed class AdminSettingsController : ControllerBase
             new("cloudflare-flux", "Cloudflare Workers AI (FLUX.1 schnell)", "~US$ 0,004 / cena"),
             new("photoroom-v2", "Photoroom API v2", "~US$ 0,020 / cena")
         ]),
-        ("background_removal", "Remoção de Fundo Transparente (Recorte Neural)",
+        ("background_removal", "Remoção de Fundo Transparente (Recorte Neural & Nuvem)",
         [
-            new("birefnet-local", "BiRefNet Neural Engine (Local Hetzner CPU)", "~US$ 0,001 / imagem (Infra própria)"),
-            new("photoroom-v2", "Photoroom API v2", "~US$ 0,020 / imagem")
+            new("isnet-local", "IS-Net Neural Local (ONNX · Recomendado / Alta Estabilidade)", "~US$ 0,001 / imagem (Infra própria)"),
+            new("birefnet-local", "BiRefNet Lite Local (ONNX · Máximo Detalhe)", "~US$ 0,001 / imagem (Infra própria)"),
+            new("u2net-local", "U²-Net Neural Local (ONNX · Rápido & Clássico)", "~US$ 0,001 / imagem (Infra própria)"),
+            new("silueta-local", "Silueta Neural Local (ONNX · Ultra Rápido / Produtos)", "~US$ 0,001 / imagem (Infra própria)"),
+            new("fal-birefnet", "fal.ai BiRefNet GPU Pro (Nuvem)", "~US$ 0,005 / imagem"),
+            new("google-gemini-bg", "Google Gemini Image (Nuvem · Recorte IA)", "~US$ 0,039 / imagem"),
+            new("photoroom-v2", "Photoroom API v2 (Nuvem E-commerce)", "~US$ 0,020 / imagem")
         ]),
         ("flyer_planning", "Planejamento & Separação de Camadas com IA",
         [

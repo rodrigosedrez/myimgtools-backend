@@ -28,7 +28,7 @@ public sealed class PortalAdminConfig
     public Dictionary<string, string> AiAssignments { get; set; } = new(StringComparer.OrdinalIgnoreCase)
     {
         ["image_generation"] = "google-gemini-image",
-        ["background_removal"] = "birefnet-local",
+        ["background_removal"] = "isnet-local",
         ["contextual_scene"] = "google-gemini-image",
         ["flyer_planning"] = "google-gemini-2.5-flash",
         ["audio_tts"] = "elevenlabs-multilingual-v2",

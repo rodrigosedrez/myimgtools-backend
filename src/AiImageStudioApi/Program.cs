@@ -279,13 +279,14 @@ aiGroup.MapPost("/remove-background", async (
     var addShadow = bool.TryParse(form["addStudioShadow"], out var sh) && sh;
     var tolerance = int.TryParse(form["tolerance"], out var tol) ? tol : 38;
     var neuralModel = string.IsNullOrWhiteSpace(form["neuralModel"]) ? null : form["neuralModel"].ToString().Trim();
+    var preferredBgProvider = req.Headers["X-Portal-Ai-BgRemoval"].FirstOrDefault();
     var allowFallback = !bool.TryParse(form["allowDevFallback"], out var fb) || fb;
     var syncMainApi = !bool.TryParse(form["syncMainApi"], out var sm) || sm;
 
     return await ExecuteAiOperationAsync(
         "remove-background", file, allowFallback, syncMainApi, ExtractBearerToken(req),
         enhancer, storage, mainApi,
-        bytes => enhancer.RemoveBackgroundAsync(bytes, file.FileName, bgHex, addShadow, allowFallback, tolerance, neuralModel, ct),
+        bytes => enhancer.RemoveBackgroundAsync(bytes, file.FileName, bgHex, addShadow, allowFallback, tolerance, neuralModel, ct, preferredBgProvider),
         ct);
 }).RequireAuthorization("media.write").DisableAntiforgery();
 
@@ -354,10 +355,11 @@ aiGroup.MapPost("/thumbnail", async (
         overlayBytes = oms.ToArray();
     }
 
+    var preferredBgProvider = req.Headers["X-Portal-Ai-BgRemoval"].FirstOrDefault();
     var (srcW, srcH) = enhancer.GetDimensions(baseImageBytes);
     var result = await enhancer.CreateThumbnailAsync(
         baseImageBytes, overlayBytes, overlayFile?.FileName, removeOverlayBg,
-        width, height, format, position, scalePct, tolerance, allowFallback, neuralModel, ct);
+        width, height, format, position, scalePct, tolerance, allowFallback, neuralModel, ct, preferredBgProvider);
 
     if (!result.Succeeded || result.OutputBytes is null)
         return Results.BadRequest(new { provider = result.ProviderUsed, message = result.ErrorMessage ?? "Falha ao gerar thumbnail." });
@@ -486,7 +488,16 @@ aiGroup.MapPost("/contextual-background", async (
     if (string.IsNullOrWhiteSpace(contextPrompt))
         return Results.BadRequest(new { message = "Informe o campo 'contextPrompt' com o contexto desejado para o fundo." });
 
-    var neuralModel = string.IsNullOrWhiteSpace(form["neuralModel"]) ? "birefnet-general-lite" : form["neuralModel"].ToString().Trim();
+    var preferredBg = req.Headers["X-Portal-Ai-BgRemoval"].FirstOrDefault()?.Trim().ToLowerInvariant();
+    var mappedNeural = preferredBg switch
+    {
+        "birefnet-local" => "birefnet-general-lite",
+        "u2net-local" => "u2net",
+        "silueta-local" => "silueta",
+        "u2netp-local" => "u2netp",
+        _ => "isnet-general-use"
+    };
+    var neuralModel = string.IsNullOrWhiteSpace(form["neuralModel"]) ? mappedNeural : form["neuralModel"].ToString().Trim();
     var addShadow = !bool.TryParse(form["addShadow"], out var sh) || sh;
     var allowFallback = !bool.TryParse(form["allowDevFallback"], out var fb) || fb;
     var syncMainApi = !bool.TryParse(form["syncMainApi"], out var sm) || sm;
@@ -513,6 +524,7 @@ aiGroup.MapPost("/thumbnail-plan", async (
 
 // 7. Geração / Pesquisa direta de imagem por IA para camada de Fundo ou Personagem (+ recorte neural opcional)
 aiGroup.MapPost("/generate-layer", async (
+    HttpRequest httpRequest,
     GenerateLayerImageRequest request,
     System.Security.Claims.ClaimsPrincipal user,
     IThumbnailLayerPlannerService planner,
@@ -526,8 +538,18 @@ aiGroup.MapPost("/generate-layer", async (
         || user.IsInRole("Admin")
         || string.Equals(user.FindFirst("is_admin")?.Value, "true", StringComparison.OrdinalIgnoreCase);
 
+    // Respeita a IA configurada pelo Administrador em Configurações -> IAs do Sistema
+    var adminImageAi = httpRequest.Headers["X-Portal-Ai-Image"].FirstOrDefault()?.Trim().ToLowerInvariant();
+    var mappedAdminProvider = adminImageAi switch
+    {
+        "google-gemini-image" => "gemini",
+        "cloudflare-flux" => "cloudflare-flux",
+        "fal-flux-pro" => "fal-flux-pro",
+        _ => request.ImageProvider
+    };
+
     var effectiveRequest = isPaidOrAdmin
-        ? request
+        ? request with { ImageProvider = mappedAdminProvider }
         : request with
         {
             QualityTier = "draft",
