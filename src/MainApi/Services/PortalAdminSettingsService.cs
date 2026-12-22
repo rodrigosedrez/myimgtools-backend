@@ -30,7 +30,7 @@ public sealed class PortalAdminConfig
         ["image_generation"] = "google-gemini-image",
         ["background_removal"] = "isnet-local",
         ["contextual_scene"] = "google-gemini-image",
-        ["ecommerce_product_shot"] = "fal-bria-product-shot",
+        ["ecommerce_product_shot"] = "local-ecommerce-engine",
         ["flyer_planning"] = "google-gemini-2.5-flash",
         ["audio_tts"] = "elevenlabs-multilingual-v2",
         ["video_generation"] = "fal-kling-video",

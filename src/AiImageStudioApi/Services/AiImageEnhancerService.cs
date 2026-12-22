@@ -556,8 +556,8 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
         var preset = (scenePreset ?? "white_studio").Trim().ToLowerInvariant();
         var provider = (preferredProvider ?? "fal-bria-product-shot").Trim().ToLowerInvariant();
 
-        // Preset "white_studio" ou provedor "local-white-studio" -> Auto-enquadramento 84% + Fundo Branco Puro + Sombra de Contato
-        if (preset == "white_studio" || provider == "local-white-studio")
+        // Preset "white_studio" ou provedores locais -> Auto-enquadramento 84% + Fundo Branco Puro + Sombra de Contato
+        if (preset == "white_studio" || provider is "local-white-studio" or "local-ecommerce-engine")
         {
             if (provider == "photoroom-v2-studio" && _config.PhotoroomConfigured)
             {

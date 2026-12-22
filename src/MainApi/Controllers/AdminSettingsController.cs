@@ -99,10 +99,11 @@ public sealed class AdminSettingsController : ControllerBase
         ]),
         ("ecommerce_product_shot", "Fotografia Comercial E-commerce IA (Modo Estúdio / Produto)",
         [
+            new("local-ecommerce-engine", "Criação Local (Editor Local + 3 Variações Banner/Vertical)", "Gratuito / Infra própria ($0)"),
+            new("local-white-studio", "Estúdio Branco Automático 84% (IS-Net Local + Sombra)", "~US$ 0,001 / foto"),
             new("fal-bria-product-shot", "Bria Product Shot (fal.ai · Preserva 100% do produto & rótulo)", "~US$ 0,040 / foto"),
             new("photoroom-v2-studio", "Photoroom API v2 Studio (Cenário & Sombra E-commerce)", "~US$ 0,020 / foto"),
-            new("google-gemini-studio", "Google Gemini Image (Cenário Comercial IA)", "~US$ 0,039 / foto"),
-            new("local-white-studio", "Estúdio Branco Automático 84% (IS-Net Local + Sombra)", "~US$ 0,001 / foto")
+            new("google-gemini-studio", "Google Gemini Image (Cenário Comercial IA)", "~US$ 0,039 / foto")
         ]),
         ("background_removal", "Remoção de Fundo Transparente (Recorte Neural & Nuvem)",
         [
