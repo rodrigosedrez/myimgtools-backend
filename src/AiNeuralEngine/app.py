@@ -10,9 +10,8 @@ app = FastAPI(title="MyImgTools AI Neural Engine (rembg ONNX)")
 
 ALLOWED_MODELS = {
     "isnet-general-use",
-    "birefnet-general-lite",
-    "birefnet-general",
     "u2net",
+    "u2net_human_seg",
     "u2netp",
     "silueta",
 }
@@ -26,6 +25,7 @@ _lock = threading.Lock()
 
 def get_session(model_name: str):
     global _active_model_name, _active_session
+    # BiRefNet exige >2.8GB de RAM em CPU e causa OOM em containers 2.5GB; redireciona com segurança para IS-Net
     if model_name not in ALLOWED_MODELS:
         model_name = "isnet-general-use"
     with _lock:

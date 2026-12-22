@@ -190,12 +190,12 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
         // Mapeamento direto da IA selecionada pelo Administrador
         AiEnhancementResult? primaryResult = provider switch
         {
-            "isnet-local" => _config.LocalNeuralConfigured
+            "isnet-local" or "birefnet-local" => _config.LocalNeuralConfigured
                 ? await RemoveBackgroundWithLocalNeuralEngineAsync(sourceBytes, fileName, backgroundColorHex, "isnet-general-use", ct)
                 : Failed("IS-Net Neural Local", "Motor neural local não configurado."),
-            "birefnet-local" => _config.LocalNeuralConfigured
-                ? await RemoveBackgroundWithLocalNeuralEngineAsync(sourceBytes, fileName, backgroundColorHex, "birefnet-general-lite", ct)
-                : Failed("BiRefNet Lite Local", "Motor neural local não configurado."),
+            "u2net-human-local" => _config.LocalNeuralConfigured
+                ? await RemoveBackgroundWithLocalNeuralEngineAsync(sourceBytes, fileName, backgroundColorHex, "u2net_human_seg", ct)
+                : Failed("U²-Net Pessoas & Retratos Local", "Motor neural local não configurado."),
             "u2net-local" => _config.LocalNeuralConfigured
                 ? await RemoveBackgroundWithLocalNeuralEngineAsync(sourceBytes, fileName, backgroundColorHex, "u2net", ct)
                 : Failed("U²-Net Neural Local", "Motor neural local não configurado."),

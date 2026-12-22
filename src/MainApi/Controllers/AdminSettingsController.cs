@@ -98,11 +98,11 @@ public sealed class AdminSettingsController : ControllerBase
         ]),
         ("background_removal", "Remoção de Fundo Transparente (Recorte Neural & Nuvem)",
         [
-            new("isnet-local", "IS-Net Neural Local (ONNX · Recomendado / Alta Estabilidade)", "~US$ 0,001 / imagem (Infra própria)"),
-            new("birefnet-local", "BiRefNet Lite Local (ONNX · Máximo Detalhe)", "~US$ 0,001 / imagem (Infra própria)"),
-            new("u2net-local", "U²-Net Neural Local (ONNX · Rápido & Clássico)", "~US$ 0,001 / imagem (Infra própria)"),
+            new("isnet-local", "IS-Net Neural Local (ONNX · Recomendado / Alta Precisão)", "~US$ 0,001 / imagem (Infra própria)"),
+            new("u2net-human-local", "U²-Net Human Seg Local (ONNX · Pessoas & Retratos)", "~US$ 0,001 / imagem (Infra própria)"),
+            new("u2net-local", "U²-Net Neural Local (ONNX · Uso Geral Clássico)", "~US$ 0,001 / imagem (Infra própria)"),
             new("silueta-local", "Silueta Neural Local (ONNX · Ultra Rápido / Produtos)", "~US$ 0,001 / imagem (Infra própria)"),
-            new("fal-birefnet", "fal.ai BiRefNet GPU Pro (Nuvem)", "~US$ 0,005 / imagem"),
+            new("fal-birefnet", "fal.ai BiRefNet GPU Pro (Nuvem · Máximo Detalhe)", "~US$ 0,005 / imagem"),
             new("google-gemini-bg", "Google Gemini Image (Nuvem · Recorte IA)", "~US$ 0,039 / imagem"),
             new("photoroom-v2", "Photoroom API v2 (Nuvem E-commerce)", "~US$ 0,020 / imagem")
         ]),
