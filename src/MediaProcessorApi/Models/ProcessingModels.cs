@@ -16,7 +16,8 @@ public sealed record ImageTransformSpec(
     PresetImageType ImageType = PresetImageType.ProductMain,
     Guid? PlatformPresetId = null,
     bool IsThumbnail = false,
-    string? PlacementAnchor = null);
+    string? PlacementAnchor = null,
+    string? VariationGroupKey = null);
 
 public sealed record ImageTransformOutput(
     byte[] Bytes,
@@ -44,7 +45,8 @@ public sealed record GeneratedMediaItem(
     Guid? MainApiProcessedImageId,
     string? Note = null,
     string? ThumbnailStorageKey = null,
-    string? ThumbnailDownloadUrl = null);
+    string? ThumbnailDownloadUrl = null,
+    string? VariationGroupKey = null);
 
 public sealed record MediaProcessBatchResponse(
     string OriginalFileName,

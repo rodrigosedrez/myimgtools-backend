@@ -263,6 +263,7 @@ async Task<IResult> HandleProcessPortal(
 
         if (isVerticalOrVideoCover)
         {
+            var groupKey = $"vgroup:{p.Id:N}:{w}x{h}";
             var verticalPositions = new[] { ("Topo", "Top"), ("Meio", "Middle"), ("Baixo", "Bottom") };
             foreach (var (ptLabel, anchor) in verticalPositions)
             {
@@ -279,11 +280,13 @@ async Task<IResult> HandleProcessPortal(
                     ImageType: p.ImageType,
                     PlatformPresetId: p.Id,
                     IsThumbnail: p.ImageType is PresetImageType.Thumbnail or PresetImageType.VideoCover,
-                    PlacementAnchor: anchor));
+                    PlacementAnchor: anchor,
+                    VariationGroupKey: groupKey));
             }
         }
         else if (isBanner)
         {
+            var groupKey = $"bgroup:{p.Id:N}:{w}x{h}";
             var bannerPositions = new[] { ("Esquerda", "Left"), ("Centro", "Center"), ("Direita", "Right") };
             foreach (var (ptLabel, anchor) in bannerPositions)
             {
@@ -300,7 +303,8 @@ async Task<IResult> HandleProcessPortal(
                     ImageType: p.ImageType,
                     PlatformPresetId: p.Id,
                     IsThumbnail: false,
-                    PlacementAnchor: anchor));
+                    PlacementAnchor: anchor,
+                    VariationGroupKey: groupKey));
             }
         }
         else
@@ -691,7 +695,8 @@ static async Task<MediaProcessBatchResponse> ExecuteProcessingBatchAsync(
                     ? $"Salvo no bucket '{storage.BucketName}' como Miniatura (Thumb) + Pacote ZIP."
                     : transformed.Note,
                 ThumbnailStorageKey: thumbKey,
-                ThumbnailDownloadUrl: $"/api/v1/files/{thumbKey}"));
+                ThumbnailDownloadUrl: $"/api/v1/files/{thumbKey}",
+                VariationGroupKey: spec.VariationGroupKey));
         }
 
         if (mainApiJobId.HasValue)
