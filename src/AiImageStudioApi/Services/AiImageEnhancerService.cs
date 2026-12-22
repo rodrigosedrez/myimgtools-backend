@@ -65,6 +65,16 @@ public interface IAiImageEnhancerService
         bool addShadow = true,
         bool allowDevFallback = true,
         CancellationToken ct = default);
+
+    Task<AiEnhancementResult> GenerateEcommerceProductShotAsync(
+        byte[] sourceBytes,
+        string fileName,
+        string scenePreset,
+        string? customScenePrompt,
+        int targetWidth,
+        int targetHeight,
+        string? preferredProvider = null,
+        CancellationToken ct = default);
 }
 
 public sealed class AiImageEnhancerService : IAiImageEnhancerService
@@ -528,6 +538,341 @@ public sealed class AiImageEnhancerService : IAiImageEnhancerService
             }
         }
         return Failed($"Neural Local ({chosenModel})", "Falha temporária ao conectar no motor neural local.");
+    }
+
+    // 5. Fotografia Comercial E-commerce (Modo 3: Bria Product Shot fal.ai / Photoroom v2 / Gemini / Estúdio Branco 85%)
+    public async Task<AiEnhancementResult> GenerateEcommerceProductShotAsync(
+        byte[] sourceBytes,
+        string fileName,
+        string scenePreset,
+        string? customScenePrompt,
+        int targetWidth,
+        int targetHeight,
+        string? preferredProvider = null,
+        CancellationToken ct = default)
+    {
+        var outW = Math.Clamp(targetWidth > 0 ? targetWidth : 1080, 400, 2400);
+        var outH = Math.Clamp(targetHeight > 0 ? targetHeight : 1080, 400, 2400);
+        var preset = (scenePreset ?? "white_studio").Trim().ToLowerInvariant();
+        var provider = (preferredProvider ?? "fal-bria-product-shot").Trim().ToLowerInvariant();
+
+        // Preset "white_studio" ou provedor "local-white-studio" -> Auto-enquadramento 84% + Fundo Branco Puro + Sombra de Contato
+        if (preset == "white_studio" || provider == "local-white-studio")
+        {
+            if (provider == "photoroom-v2-studio" && _config.PhotoroomConfigured)
+            {
+                var prWhite = await RemoveBackgroundWithPhotoroomAsync(sourceBytes, fileName, "#FFFFFF", addStudioShadow: true, ct);
+                if (prWhite.Succeeded) return prWhite;
+            }
+            return await BuildWhiteStudioEcommerceShotAsync(sourceBytes, fileName, outW, outH, ct);
+        }
+
+        var sceneDesc = ResolveEcommerceSceneDescription(preset, customScenePrompt);
+
+        AiEnhancementResult? res = provider switch
+        {
+            "fal-bria-product-shot" => await GenerateWithFalBriaProductShotAsync(sourceBytes, fileName, sceneDesc, ct),
+            "photoroom-v2-studio" => await GenerateWithPhotoroomSceneAsync(sourceBytes, fileName, sceneDesc, ct),
+            "google-gemini-studio" => await GenerateWithGeminiProductShotAsync(sourceBytes, sceneDesc, ct),
+            _ => await GenerateWithFalBriaProductShotAsync(sourceBytes, fileName, sceneDesc, ct)
+        };
+
+        if (res is { Succeeded: true })
+            return res;
+
+        // Fallback inteligente caso a IA primária esteja sem chave ou temporariamente indisponível
+        if (provider != "google-gemini-studio" && _config.GeminiConfigured)
+        {
+            var gemFallback = await GenerateWithGeminiProductShotAsync(sourceBytes, sceneDesc, ct);
+            if (gemFallback.Succeeded)
+                return gemFallback with { Note = $"{gemFallback.Note} (Fallback automático após {res?.ProviderUsed})" };
+        }
+
+        // Último fallback seguro: Estúdio Branco 84% com recorte neural local
+        var whiteFallback = await BuildWhiteStudioEcommerceShotAsync(sourceBytes, fileName, outW, outH, ct);
+        if (whiteFallback.Succeeded)
+            return whiteFallback with { Note = $"{whiteFallback.Note} (Fallback automático: {res?.ErrorMessage})" };
+
+        return res ?? Failed("E-commerce Product Shot IA", "Não foi possível gerar a fotografia comercial.");
+    }
+
+    private static string ResolveEcommerceSceneDescription(string preset, string? customPrompt)
+    {
+        if (!string.IsNullOrWhiteSpace(customPrompt))
+        {
+            var cleaned = new string(customPrompt.Trim().Where(c => !char.IsControl(c)).ToArray());
+            return $"Commercial studio product photography, {cleaned}, sharp focus on product, realistic soft contact shadow, clean professional lighting";
+        }
+
+        return preset switch
+        {
+            "marble_luxury" => "Commercial product photography placed on a polished white Carrara marble countertop with soft natural window light from the side, realistic contact shadow, bright minimalist luxury background",
+            "warm_wood" => "Commercial product photography placed on a warm natural oak wood table with soft sunlight, gentle blurred modern studio background, realistic soft shadow",
+            "minimal_podium" => "Commercial product photography placed on a sleek matte beige geometric pedestal podium, warm studio softbox lighting, clean neutral pastel backdrop, realistic contact shadow",
+            "lifestyle_nature" => "Commercial product photography on a light stone surface with subtle soft botanical shadows and fresh natural morning sunlight, airy modern e-commerce aesthetic",
+            "dark_luxury" => "Commercial luxury product photography on a dark matte slate stone surface with dramatic soft rim studio lighting, subtle reflection and deep realistic shadow",
+            _ => "Commercial product photography on a clean bright minimalist studio tabletop with soft diffused studio lighting and realistic contact shadow"
+        };
+    }
+
+    private async Task<AiEnhancementResult> GenerateWithFalBriaProductShotAsync(
+        byte[] sourceBytes,
+        string fileName,
+        string sceneDescription,
+        CancellationToken ct)
+    {
+        if (!_config.FalAiConfigured)
+            return Failed("Bria Product Shot (fal.ai)", "Chave FAL_AI_API_KEY não configurada no servidor.");
+
+        try
+        {
+            var normalized = await EnsureImageSharpReadableAsync(sourceBytes, fileName, ct);
+            var dataUri = $"data:image/png;base64,{Convert.ToBase64String(normalized)}";
+            var payload = new
+            {
+                image_url = dataUri,
+                scene_description = sceneDescription,
+                placement_type = "automatic",
+                optimize_description = true,
+                num_results = 1,
+                fast = true
+            };
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, "https://fal.run/fal-ai/bria/product-shot")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+            };
+            req.Headers.TryAddWithoutValidation("Authorization", $"Key {_config.FalAiApiKey}");
+
+            using var res = await _httpClient.SendAsync(req, ct);
+            var rawJson = await res.Content.ReadAsStringAsync(ct);
+            if (!res.IsSuccessStatusCode)
+                return Failed("Bria Product Shot (fal.ai)", $"fal.ai Bria retornou HTTP {(int)res.StatusCode}: {Truncate(rawJson, 200)}");
+
+            using var doc = JsonDocument.Parse(rawJson);
+            string? outUrl = null;
+            if (doc.RootElement.TryGetProperty("images", out var imgs) && imgs.ValueKind == JsonValueKind.Array && imgs.GetArrayLength() > 0)
+            {
+                if (imgs[0].TryGetProperty("url", out var u1)) outUrl = u1.GetString();
+            }
+            else if (doc.RootElement.TryGetProperty("image", out var imgEl) && imgEl.TryGetProperty("url", out var u2))
+            {
+                outUrl = u2.GetString();
+            }
+
+            if (string.IsNullOrWhiteSpace(outUrl))
+                return Failed("Bria Product Shot (fal.ai)", "Bria Product Shot não retornou URL de imagem.");
+
+            var outBytes = await _httpClient.GetByteArrayAsync(outUrl, ct);
+            var (w, h) = GetDimensions(outBytes);
+            return new AiEnhancementResult(
+                Succeeded: true,
+                OutputBytes: outBytes,
+                ContentType: "image/png",
+                FileExtension: ".png",
+                Format: ImageFormat.Png,
+                Width: w,
+                Height: h,
+                ProviderUsed: "Bria Product Shot (fal.ai · Preserva 100% do produto)",
+                IsDevFallback: false,
+                Note: "Fotografia comercial gerada via Bria Product Shot preservando rótulo e geometria originais.");
+        }
+        catch (Exception ex)
+        {
+            return Failed("Bria Product Shot (fal.ai)", $"Erro ao chamar Bria Product Shot: {ex.Message}");
+        }
+    }
+
+    private async Task<AiEnhancementResult> GenerateWithPhotoroomSceneAsync(
+        byte[] sourceBytes,
+        string fileName,
+        string sceneDescription,
+        CancellationToken ct)
+    {
+        if (!_config.PhotoroomConfigured)
+            return Failed("Photoroom API v2 Studio", "Chave PHOTOROOM_API_KEY não configurada no servidor.");
+
+        try
+        {
+            using var form = new MultipartFormDataContent();
+            var fileContent = new ByteArrayContent(sourceBytes);
+            fileContent.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+            form.Add(fileContent, "imageFile", fileName);
+            form.Add(new StringContent("true"), "removeBackground");
+            form.Add(new StringContent("0.1"), "padding");
+            form.Add(new StringContent("ai.soft"), "shadow.mode");
+            form.Add(new StringContent(sceneDescription), "background.prompt");
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{_config.PhotoroomBaseUrl.TrimEnd('/')}/v2/edit")
+            {
+                Content = form
+            };
+            req.Headers.Add("x-api-key", _config.PhotoroomApiKey);
+
+            using var res = await _httpClient.SendAsync(req, ct);
+            if (!res.IsSuccessStatusCode)
+            {
+                var err = await res.Content.ReadAsStringAsync(ct);
+                return Failed("Photoroom API v2 Studio", $"Photoroom retornou HTTP {(int)res.StatusCode}: {Truncate(err, 200)}");
+            }
+
+            var outBytes = await res.Content.ReadAsByteArrayAsync(ct);
+            var (w, h) = GetDimensions(outBytes);
+            return new AiEnhancementResult(
+                Succeeded: true,
+                OutputBytes: outBytes,
+                ContentType: "image/png",
+                FileExtension: ".png",
+                Format: ImageFormat.Png,
+                Width: w,
+                Height: h,
+                ProviderUsed: "Photoroom API v2 Studio",
+                IsDevFallback: false,
+                Note: "Fotografia comercial com enquadramento e sombra gerada via Photoroom API v2.");
+        }
+        catch (Exception ex)
+        {
+            return Failed("Photoroom API v2 Studio", $"Erro ao chamar Photoroom Studio: {ex.Message}");
+        }
+    }
+
+    private async Task<AiEnhancementResult> GenerateWithGeminiProductShotAsync(
+        byte[] sourceBytes,
+        string sceneDescription,
+        CancellationToken ct)
+    {
+        if (!_config.GeminiConfigured)
+            return Failed("Google Gemini Product Studio", "Chave GEMINI_API_KEY não configurada no servidor.");
+
+        var prompt =
+            $"Create a high-end commercial e-commerce product photograph using the exact product from this image. " +
+            $"CRITICAL: preserve 100% of the product's exact shape, colors, brand logo, and label text without any distortion. " +
+            $"Center the product cleanly occupying about 70-80% of the frame. Scene: {sceneDescription}.";
+
+        var gem = await EditWithPromptAsync(sourceBytes, "image/png", prompt, allowDevFallback: false, ct);
+        if (!gem.Succeeded) return gem;
+        return gem with
+        {
+            ProviderUsed = $"Google Gemini Product Studio ({_config.GeminiImageModel})",
+            Note = "Fotografia comercial gerada via Google Gemini Image."
+        };
+    }
+
+    private async Task<AiEnhancementResult> BuildWhiteStudioEcommerceShotAsync(
+        byte[] sourceBytes,
+        string fileName,
+        int outW,
+        int outH,
+        CancellationToken ct)
+    {
+        var cut = await RemoveBackgroundAsync(
+            sourceBytes,
+            fileName,
+            backgroundColorHex: null,
+            addStudioShadow: false,
+            allowDevFallback: true,
+            tolerance: 36,
+            neuralModel: "isnet-general-use",
+            ct: ct,
+            preferredProvider: "isnet-local");
+
+        if (!cut.Succeeded || cut.OutputBytes is null)
+            return Failed("Estúdio Branco Automático", cut.ErrorMessage ?? "Falha ao recortar produto.");
+
+        using var fg = Image.Load<Rgba32>(cut.OutputBytes);
+
+        // 1. Detecta o Bounding Box exato do produto (pixels com alpha > 16)
+        int minX = fg.Width, minY = fg.Height, maxX = -1, maxY = -1;
+        fg.ProcessPixelRows(accessor =>
+        {
+            for (var y = 0; y < accessor.Height; y++)
+            {
+                var row = accessor.GetRowSpan(y);
+                for (var x = 0; x < row.Length; x++)
+                {
+                    if (row[x].A > 16)
+                    {
+                        if (x < minX) minX = x;
+                        if (x > maxX) maxX = x;
+                        if (y < minY) minY = y;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+        });
+
+        if (maxX > minX && maxY > minY)
+        {
+            fg.Mutate(ctx => ctx.Crop(new Rectangle(minX, minY, maxX - minX + 1, maxY - minY + 1)));
+        }
+
+        // 2. Auto-enquadramento profissional (ocupa 84% do quadro, padrão Amazon / Mercado Livre)
+        var maxProdW = (int)Math.Round(outW * 0.84);
+        var maxProdH = (int)Math.Round(outH * 0.84);
+        var scale = Math.Min((double)maxProdW / Math.Max(1, fg.Width), (double)maxProdH / Math.Max(1, fg.Height));
+        var drawW = Math.Max(1, (int)Math.Round(fg.Width * scale));
+        var drawH = Math.Max(1, (int)Math.Round(fg.Height * scale));
+
+        fg.Mutate(ctx => ctx.Resize(new ResizeOptions
+        {
+            Size = new Size(drawW, drawH),
+            Mode = ResizeMode.Stretch,
+            Sampler = KnownResamplers.Lanczos3
+        }));
+
+        using var canvas = new Image<Rgba32>(outW, outH, Color.White);
+
+        var posX = (outW - drawW) / 2;
+        var posY = (outH - drawH) / 2;
+
+        // 3. Sombra elíptica suave de contato sob a base do produto
+        var shadowCx = outW / 2f;
+        var shadowCy = posY + drawH - Math.Max(4, drawH * 0.02f);
+        var shadowRx = Math.Max(20f, drawW * 0.42f);
+        var shadowRy = Math.Max(8f, drawH * 0.055f);
+
+        canvas.ProcessPixelRows(accessor =>
+        {
+            var y0 = Math.Max(0, (int)Math.Floor(shadowCy - shadowRy * 1.4f));
+            var y1 = Math.Min(accessor.Height - 1, (int)Math.Ceiling(shadowCy + shadowRy * 1.4f));
+            var x0 = Math.Max(0, (int)Math.Floor(shadowCx - shadowRx * 1.4f));
+            var x1 = Math.Min(accessor.Width - 1, (int)Math.Ceiling(shadowCx + shadowRx * 1.4f));
+
+            for (var y = y0; y <= y1; y++)
+            {
+                var row = accessor.GetRowSpan(y);
+                var dy = (y - shadowCy) / shadowRy;
+                for (var x = x0; x <= x1; x++)
+                {
+                    var dx = (x - shadowCx) / shadowRx;
+                    var distSq = dx * dx + dy * dy;
+                    if (distSq < 1.8f)
+                    {
+                        var strength = MathF.Exp(-distSq * 2.1f) * 0.24f;
+                        var v = (byte)Math.Clamp(Math.Round(255f * (1f - strength)), 180, 255);
+                        row[x] = new Rgba32(v, v, v, 255);
+                    }
+                }
+            }
+        });
+
+        canvas.Mutate(ctx => ctx.DrawImage(fg, new Point(posX, posY), 1f));
+
+        using var ms = new MemoryStream();
+        await canvas.SaveAsPngAsync(ms, new PngEncoder { ColorType = PngColorType.Rgb }, ct);
+        var outBytes = ms.ToArray();
+
+        return new AiEnhancementResult(
+            Succeeded: true,
+            OutputBytes: outBytes,
+            ContentType: "image/png",
+            FileExtension: ".png",
+            Format: ImageFormat.Png,
+            Width: outW,
+            Height: outH,
+            ProviderUsed: "Estúdio Branco Automático 84% (IS-Net + Sombra de Contato)",
+            IsDevFallback: false,
+            Note: "Produto recortado, auto-enquadrado em 84% do quadro com sombra realista e fundo branco puro (#FFFFFF).");
     }
 
     // 4. Geração de Thumbnail a partir de Vídeo, Imagem ou Mesclagem (Base + Overlay Translúcido)

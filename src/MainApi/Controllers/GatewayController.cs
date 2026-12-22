@@ -163,6 +163,8 @@ public class GatewayController : ControllerBase
                 upstreamReq.Headers.TryAddWithoutValidation("X-Portal-Ai-Tts", ttsAi);
             if (ai.TryGetValue("video_generation", out var vidAi) && !string.IsNullOrWhiteSpace(vidAi))
                 upstreamReq.Headers.TryAddWithoutValidation("X-Portal-Ai-Video", vidAi);
+            if (ai.TryGetValue("ecommerce_product_shot", out var ecomAi) && !string.IsNullOrWhiteSpace(ecomAi))
+                upstreamReq.Headers.TryAddWithoutValidation("X-Portal-Ai-Ecommerce", ecomAi);
         }
 
         if (Request.HasFormContentType)

@@ -290,6 +290,36 @@ aiGroup.MapPost("/remove-background", async (
         ct);
 }).RequireAuthorization("media.write").DisableAntiforgery();
 
+// 1.1 Fotografia Comercial E-commerce IA (Modo 3: Bria Product Shot fal.ai / Photoroom v2 / Gemini / Estúdio Branco 84%)
+aiGroup.MapPost("/ecommerce-product-shot", async (
+    HttpRequest req,
+    IAiImageEnhancerService enhancer,
+    IObjectStorageService storage,
+    IMainApiMetadataSync mainApi,
+    CancellationToken ct) =>
+{
+    if (!req.HasFormContentType)
+        return Results.BadRequest(new { message = "Envie o arquivo via multipart/form-data." });
+
+    var form = await req.ReadFormAsync(ct);
+    var file = form.Files.GetFile("file");
+    if (file is null || file.Length == 0)
+        return Results.BadRequest(new { message = "O campo 'file' é obrigatório." });
+
+    var scenePreset = string.IsNullOrWhiteSpace(form["scenePreset"]) ? "marble_luxury" : form["scenePreset"].ToString().Trim();
+    var scenePrompt = string.IsNullOrWhiteSpace(form["scenePrompt"]) ? null : form["scenePrompt"].ToString().Trim();
+    var width = int.TryParse(form["width"], out var w) && w > 0 ? w : 1080;
+    var height = int.TryParse(form["height"], out var h) && h > 0 ? h : 1080;
+    var preferredProvider = req.Headers["X-Portal-Ai-Ecommerce"].FirstOrDefault();
+    var syncMainApi = !bool.TryParse(form["syncMainApi"], out var sm) || sm;
+
+    return await ExecuteAiOperationAsync(
+        "ecommerce-product-shot", file, allowDevFallback: true, syncMainApi, ExtractBearerToken(req),
+        enhancer, storage, mainApi,
+        bytes => enhancer.GenerateEcommerceProductShotAsync(bytes, file.FileName, scenePreset, scenePrompt, width, height, preferredProvider, ct),
+        ct);
+}).RequireAuthorization("media.write").DisableAntiforgery();
+
 // 4. Geração de Thumbnail a partir de Vídeo, Imagem ou Mesclagem (Vídeo/Imagem + Overlay Translúcido)
 aiGroup.MapPost("/thumbnail", async (
     HttpRequest req,

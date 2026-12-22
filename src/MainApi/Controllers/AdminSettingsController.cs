@@ -97,6 +97,13 @@ public sealed class AdminSettingsController : ControllerBase
             new("cloudflare-flux", "Cloudflare Workers AI (FLUX.1 schnell)", "~US$ 0,004 / cena"),
             new("photoroom-v2", "Photoroom API v2", "~US$ 0,020 / cena")
         ]),
+        ("ecommerce_product_shot", "Fotografia Comercial E-commerce IA (Modo Estúdio / Produto)",
+        [
+            new("fal-bria-product-shot", "Bria Product Shot (fal.ai · Preserva 100% do produto & rótulo)", "~US$ 0,040 / foto"),
+            new("photoroom-v2-studio", "Photoroom API v2 Studio (Cenário & Sombra E-commerce)", "~US$ 0,020 / foto"),
+            new("google-gemini-studio", "Google Gemini Image (Cenário Comercial IA)", "~US$ 0,039 / foto"),
+            new("local-white-studio", "Estúdio Branco Automático 84% (IS-Net Local + Sombra)", "~US$ 0,001 / foto")
+        ]),
         ("background_removal", "Remoção de Fundo Transparente (Recorte Neural & Nuvem)",
         [
             new("isnet-local", "IS-Net Neural Local (ONNX · Recomendado / Alta Precisão)", "~US$ 0,001 / imagem (Infra própria)"),
