@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using Domain.Enums;
 using PresetsCatalogApi.Models;
 
@@ -11,15 +12,71 @@ public interface IPortalRegistry
     EcommercePortalTarget Add(CreatePortalRequest request);
     EcommercePortalTarget? Toggle(Guid id);
     bool Remove(Guid id);
+    int RemoveByName(string name);
 }
 
 public sealed class PortalRegistry : IPortalRegistry
 {
     private readonly ConcurrentDictionary<Guid, EcommercePortalTarget> _portals = new();
+    private readonly string? _storagePath;
+    private readonly object _fileLock = new();
+    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true, PropertyNameCaseInsensitive = true };
 
-    public PortalRegistry()
+    public PortalRegistry() : this(storagePath: null)
     {
-        SeedDefaultPortals();
+    }
+
+    public PortalRegistry(string? storagePath)
+    {
+        _storagePath = string.IsNullOrWhiteSpace(storagePath) ? null : storagePath.Trim();
+        if (!TryLoadFromDisk())
+        {
+            SeedDefaultPortals();
+            TrySaveToDisk();
+        }
+    }
+
+    private bool TryLoadFromDisk()
+    {
+        if (string.IsNullOrEmpty(_storagePath))
+            return false;
+        try
+        {
+            if (!File.Exists(_storagePath))
+                return false;
+            var raw = File.ReadAllText(_storagePath);
+            var list = JsonSerializer.Deserialize<List<EcommercePortalTarget>>(raw, JsonOpts);
+            if (list is null)
+                return false;
+            foreach (var p in list)
+                _portals[p.Id] = p;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void TrySaveToDisk()
+    {
+        if (string.IsNullOrEmpty(_storagePath))
+            return;
+        lock (_fileLock)
+        {
+            try
+            {
+                var dir = Path.GetDirectoryName(_storagePath);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+                var json = JsonSerializer.Serialize(_portals.Values.OrderBy(p => p.CreatedAtUtc).ThenBy(p => p.Name).ToList(), JsonOpts);
+                File.WriteAllText(_storagePath, json);
+            }
+            catch
+            {
+                // Mantém em memória se o filesystem for somente leitura
+            }
+        }
     }
 
     private void SeedDefaultPortals()
@@ -95,6 +152,7 @@ public sealed class PortalRegistry : IPortalRegistry
         };
 
         _portals[portal.Id] = portal;
+        TrySaveToDisk();
         return portal;
     }
 
@@ -104,8 +162,31 @@ public sealed class PortalRegistry : IPortalRegistry
             return null;
 
         portal.Enabled = !portal.Enabled;
+        TrySaveToDisk();
         return portal;
     }
 
-    public bool Remove(Guid id) => _portals.TryRemove(id, out _);
+    public bool Remove(Guid id)
+    {
+        var removed = _portals.TryRemove(id, out _);
+        if (removed) TrySaveToDisk();
+        return removed;
+    }
+
+    public int RemoveByName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return 0;
+        var target = name.Trim();
+        var ids = _portals.Values
+            .Where(p => string.Equals(p.Name.Trim(), target, StringComparison.OrdinalIgnoreCase))
+            .Select(p => p.Id)
+            .ToList();
+        var count = 0;
+        foreach (var id in ids)
+        {
+            if (_portals.TryRemove(id, out _)) count++;
+        }
+        if (count > 0) TrySaveToDisk();
+        return count;
+    }
 }

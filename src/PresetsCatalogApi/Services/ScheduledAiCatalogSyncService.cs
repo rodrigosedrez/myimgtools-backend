@@ -8,6 +8,8 @@ public interface IScheduleState
     bool Enabled { get; }
     int IntervalDays { get; }
     DateTime? NextRunUtc { get; }
+    DateTime? LastRunUtc { get; }
+    void MarkRunCompleted(DateTime utcNow);
 }
 
 public sealed class ScheduledAiCatalogSyncService : BackgroundService, IScheduleState
@@ -20,6 +22,12 @@ public sealed class ScheduledAiCatalogSyncService : BackgroundService, ISchedule
     public bool Enabled => _options.EnableScheduledSync;
     public int IntervalDays => Math.Max(1, _options.SyncIntervalDays);
     public DateTime? NextRunUtc { get; private set; }
+    public DateTime? LastRunUtc { get; private set; }
+
+    public void MarkRunCompleted(DateTime utcNow)
+    {
+        LastRunUtc = utcNow;
+    }
 
     public ScheduledAiCatalogSyncService(
         IServiceScopeFactory scopeFactory,
@@ -42,6 +50,7 @@ public sealed class ScheduledAiCatalogSyncService : BackgroundService, ISchedule
         }
 
         var interval = TimeSpan.FromDays(IntervalDays);
+        NextRunUtc = DateTime.UtcNow.Add(interval);
         _logger.LogInformation(
             "Agendamento automático da coleta IA ativado: execução periódica a cada {Days} dia(s).",
             IntervalDays);
@@ -106,6 +115,7 @@ public sealed class ScheduledAiCatalogSyncService : BackgroundService, ISchedule
                 using var scope = _scopeFactory.CreateScope();
                 var orchestrator = scope.ServiceProvider.GetRequiredService<IAiCatalogOrchestrator>();
                 var report = await orchestrator.AnalyzeAsync(portalId: null, autoPublish: true, stoppingToken);
+                LastRunUtc = DateTime.UtcNow;
 
                 _logger.LogInformation(
                     "Coleta automática (a cada {Days} dias) concluída: {Portals} portais, {Discovered} presets descobertos, {Proposals} novas propostas.",

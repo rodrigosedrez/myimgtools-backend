@@ -89,10 +89,10 @@ public class GatewayController : ControllerBase
         return Ok(new { clearedPrefix = prefix, timestampUtc = DateTime.UtcNow });
     }
 
-    // Proxy seguro para PresetsCatalogApi (exige autenticação JWT na borda do Gateway)
+    // Proxy seguro para PresetsCatalogApi (restrito ao Administrador — escopo users.manage)
     [AcceptVerbs("GET", "POST", "PUT", "PATCH", "DELETE")]
     [Route("catalog/{**downstreamPath}")]
-    [Authorize]
+    [Authorize(Policy = OAuth2Scopes.UsersManage)]
     [DisableRequestSizeLimit]
     public Task ProxyCatalog(string downstreamPath, CancellationToken ct) =>
         ForwardAsync(_options.PresetsCatalogBaseUrl, $"/api/v1/{downstreamPath}", ct);

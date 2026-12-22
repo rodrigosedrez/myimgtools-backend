@@ -1,21 +1,26 @@
 using System.Net.Http.Headers;
 using System.Security.Claims;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Aplication.Billing;
+using Aplication.Caching;
 using Domain.Entities;
 using Domain.Enums;
 using Domain.Repositories;
+using Domain.ValueObjects;
 using Infrastructure.Context;
 using MainApi.Security;
 using MainApi.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace MainApi.Controllers;
 
 [ApiController]
+[Authorize]
 [Route("api/v1/admin/settings")]
 [Produces("application/json")]
 public sealed class AdminSettingsController : ControllerBase
@@ -27,6 +32,9 @@ public sealed class AdminSettingsController : ControllerBase
     private readonly AppDbContext _db;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly IConfiguration _configuration;
+    private readonly IOAuthTokenService _tokenService;
+    private readonly OAuth2Options _oauthOptions;
+    private readonly IRedisCacheService? _cache;
 
     public AdminSettingsController(
         IPortalAdminSettingsService settingsService,
@@ -35,7 +43,10 @@ public sealed class AdminSettingsController : ControllerBase
         ICreditTransactionRepository creditRepo,
         AppDbContext db,
         IHttpClientFactory httpClientFactory,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        IOAuthTokenService tokenService,
+        IOptions<OAuth2Options> oauthOptions,
+        IRedisCacheService? cache = null)
     {
         _settingsService = settingsService;
         _emailService = emailService;
@@ -44,6 +55,9 @@ public sealed class AdminSettingsController : ControllerBase
         _db = db;
         _httpClientFactory = httpClientFactory;
         _configuration = configuration;
+        _tokenService = tokenService;
+        _oauthOptions = oauthOptions.Value;
+        _cache = cache;
     }
 
     public sealed record AiFieldOption(string Id, string Label, string PricingHint);
@@ -82,6 +96,15 @@ public sealed class AdminSettingsController : ControllerBase
         int Credits = 50,
         string PreferredLocale = "pt-BR",
         bool SendWelcomeEmail = true);
+
+    public sealed record AddEcommercePortalRequest(
+        string Name,
+        string Platform = "Custom",
+        string? ReferenceUrl = null,
+        string? Notes = null,
+        bool CreateStarterPresets = true);
+
+    public sealed record RunEcommerceCollectorRequest(Guid? PortalId = null);
 
     private static readonly IReadOnlyList<(string Key, string Label, AiFieldOption[] Options)> AiFieldCatalog =
     [
@@ -167,37 +190,30 @@ public sealed class AdminSettingsController : ControllerBase
 
     private async Task<bool> IsAdminAuthorizedAsync(CancellationToken ct)
     {
-        // Somente um dos dois administradores oficiais definidos no .env (AdminBootstrap:Users) pode acessar o menu de Configurações
-        if (User.Identity?.IsAuthenticated == true)
-        {
-            var claimName = User.FindFirstValue(ClaimTypes.Name);
-            var claimEmail = User.FindFirstValue(ClaimTypes.Email);
-            var claimId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        // Somente um dos administradores oficiais definidos no .env (AdminBootstrap:Users),
+        // autenticado via JWT válido e com conta ativa no PostgreSQL, pode acessar Configurações.
+        if (User.Identity?.IsAuthenticated != true)
+            return false;
 
-            UserAccount? user = null;
-            if (Guid.TryParse(claimId, out var userId))
-                user = await _userRepository.GetByIdAsync(userId, ct);
-            if (user is null && !string.IsNullOrWhiteSpace(claimEmail))
-                user = await _userRepository.GetByEmailAsync(claimEmail, ct);
-            if (user is null && !string.IsNullOrWhiteSpace(claimName))
-                user = await _userRepository.GetByUsernameAsync(claimName, ct);
+        var claimName = User.FindFirstValue(ClaimTypes.Name);
+        var claimEmail = User.FindFirstValue(ClaimTypes.Email);
+        var claimId = User.FindFirstValue(ClaimTypes.NameIdentifier);
 
-            if (user is not null && user.IsActive)
-            {
-                if (IsEnvAdminMatch(user.Email, user.Username, user.GoogleEmail, user.FacebookEmail))
-                    return true;
-            }
-            else if (IsEnvAdminMatch(claimEmail, claimName))
-            {
-                return true;
-            }
-        }
+        UserAccount? user = null;
+        if (Guid.TryParse(claimId, out var userId))
+            user = await _userRepository.GetByIdAsync(userId, ct);
+        if (user is null && !string.IsNullOrWhiteSpace(claimEmail))
+            user = await _userRepository.GetByEmailAsync(claimEmail, ct);
+        if (user is null && !string.IsNullOrWhiteSpace(claimName))
+            user = await _userRepository.GetByUsernameAsync(claimName, ct);
 
-        return false;
+        if (user is null || !user.IsActive)
+            return false;
+
+        return IsEnvAdminMatch(user.Email, user.Username, user.GoogleEmail, user.FacebookEmail);
     }
 
     [HttpGet]
-    [AllowAnonymous]
     public async Task<IActionResult> GetSettings(CancellationToken ct)
     {
         if (!await IsAdminAuthorizedAsync(ct))
@@ -251,11 +267,15 @@ public sealed class AdminSettingsController : ControllerBase
     }
 
     [HttpPut("ai")]
-    [AllowAnonymous]
     public async Task<IActionResult> UpdateAiSettings([FromBody] UpdateAiRequest request, CancellationToken ct)
     {
         if (!await IsAdminAuthorizedAsync(ct))
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var allowedByField = AiFieldCatalog.ToDictionary(
+            f => f.Key,
+            f => f.Options.Select(o => o.Id).ToHashSet(StringComparer.OrdinalIgnoreCase),
+            StringComparer.OrdinalIgnoreCase);
 
         await _settingsService.UpdateAsync(cfg =>
         {
@@ -263,8 +283,15 @@ public sealed class AdminSettingsController : ControllerBase
             {
                 foreach (var kv in request.AiAssignments)
                 {
-                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrWhiteSpace(kv.Value))
-                        cfg.AiAssignments[kv.Key.Trim()] = kv.Value.Trim();
+                    var key = kv.Key?.Trim();
+                    var val = kv.Value?.Trim();
+                    if (!string.IsNullOrWhiteSpace(key) &&
+                        !string.IsNullOrWhiteSpace(val) &&
+                        allowedByField.TryGetValue(key, out var validOptions) &&
+                        validOptions.Contains(val))
+                    {
+                        cfg.AiAssignments[key] = val;
+                    }
                 }
             }
         }, ct);
@@ -273,7 +300,6 @@ public sealed class AdminSettingsController : ControllerBase
     }
 
     [HttpPut("costs")]
-    [AllowAnonymous]
     public async Task<IActionResult> UpdateServiceCosts([FromBody] UpdateCostsRequest request, CancellationToken ct)
     {
         if (!await IsAdminAuthorizedAsync(ct))
@@ -285,7 +311,7 @@ public sealed class AdminSettingsController : ControllerBase
             {
                 foreach (var kv in request.ServiceCostOverrides)
                 {
-                    if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value >= 0)
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value is >= 0 and <= 10000)
                         cfg.ServiceCostOverrides[kv.Key.Trim()] = kv.Value;
                 }
             }
@@ -295,7 +321,6 @@ public sealed class AdminSettingsController : ControllerBase
     }
 
     [HttpPut("plans")]
-    [AllowAnonymous]
     public async Task<IActionResult> UpdatePlans([FromBody] UpdatePlansRequest request, CancellationToken ct)
     {
         if (!await IsAdminAuthorizedAsync(ct))
@@ -308,7 +333,7 @@ public sealed class AdminSettingsController : ControllerBase
                 foreach (var ov in request.Offers)
                 {
                     if (string.IsNullOrWhiteSpace(ov.Region) || string.IsNullOrWhiteSpace(ov.OfferCode)) continue;
-                    if (ov.DisplayAmount <= 0 || ov.CreditsGranted <= 0) continue;
+                    if (ov.DisplayAmount <= 0 || ov.DisplayAmount > 100000m || ov.CreditsGranted <= 0 || ov.CreditsGranted > 1000000) continue;
                     var key = $"{ov.Region.Trim().ToUpperInvariant()}:{ov.OfferCode.Trim()}";
                     cfg.OfferOverrides[key] = new BillingCatalog.OfferPriceOverride(ov.DisplayAmount, ov.CreditsGranted);
                 }
@@ -328,7 +353,6 @@ public sealed class AdminSettingsController : ControllerBase
     }
 
     [HttpPut("project-limits")]
-    [AllowAnonymous]
     public async Task<IActionResult> UpdateProjectLimits([FromBody] UpdateProjectLimitsRequest request, CancellationToken ct)
     {
         if (!await IsAdminAuthorizedAsync(ct))
@@ -353,7 +377,6 @@ public sealed class AdminSettingsController : ControllerBase
     }
 
     [HttpPut("email")]
-    [AllowAnonymous]
     public async Task<IActionResult> UpdateEmailSettings([FromBody] UpdateEmailRequest request, CancellationToken ct)
     {
         if (!await IsAdminAuthorizedAsync(ct))
@@ -380,7 +403,6 @@ public sealed class AdminSettingsController : ControllerBase
     }
 
     [HttpPost("email/send-campaign")]
-    [AllowAnonymous]
     public async Task<IActionResult> SendCampaign([FromBody] SendCampaignRequest request, CancellationToken ct)
     {
         if (!await IsAdminAuthorizedAsync(ct))
@@ -437,7 +459,6 @@ public sealed class AdminSettingsController : ControllerBase
     }
 
     [HttpPost("test-visitor")]
-    [AllowAnonymous]
     public async Task<IActionResult> CreateTestVisitor([FromBody] CreateTestVisitorRequest request, CancellationToken ct)
     {
         if (!await IsAdminAuthorizedAsync(ct))
@@ -510,7 +531,6 @@ public sealed class AdminSettingsController : ControllerBase
     }
 
     [HttpGet("overview")]
-    [AllowAnonymous]
     public async Task<IActionResult> GetOverview(CancellationToken ct)
     {
         if (!await IsAdminAuthorizedAsync(ct))
@@ -747,6 +767,445 @@ public sealed class AdminSettingsController : ControllerBase
         catch
         {
             return (true, "Chave ativa (tempo limite ao consultar saldo Stripe)");
+        }
+    }
+
+    private string GetPresetsCatalogBaseUrl()
+    {
+        var baseUrl = _configuration["PresetsCatalogApi:BaseUrl"]
+            ?? _configuration["Gateway:PresetsCatalogBaseUrl"]
+            ?? "http://localhost:8081";
+        return baseUrl.TrimEnd('/');
+    }
+
+    private string? MintInternalCatalogToken()
+    {
+        var svcClient = _oauthOptions.Clients.FirstOrDefault(c =>
+            c.AllowedGrantTypes.Any(g => string.Equals(g, "client_credentials", StringComparison.OrdinalIgnoreCase)) &&
+            c.AllowedScopes.Any(s => string.Equals(s, OAuth2Scopes.PresetsWrite, StringComparison.OrdinalIgnoreCase)));
+
+        if (svcClient is not null)
+        {
+            var tokenRes = _tokenService.IssueToken(new OAuthTokenRequest(
+                GrantType: "client_credentials",
+                ClientId: svcClient.ClientId,
+                ClientSecret: svcClient.ClientSecret,
+                Scope: $"{OAuth2Scopes.PresetsRead} {OAuth2Scopes.PresetsWrite}"));
+            if (tokenRes.Succeeded && !string.IsNullOrWhiteSpace(tokenRes.Token?.AccessToken))
+                return tokenRes.Token.AccessToken;
+        }
+
+        var authHeader = Request.Headers.Authorization.ToString();
+        return authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+            ? authHeader["Bearer ".Length..].Trim()
+            : null;
+    }
+
+    [HttpGet("ecommerce")]
+    public async Task<IActionResult> GetEcommerceManagement(CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var dbPresets = await _db.PlatformPresets.AsNoTracking().ToListAsync(ct);
+        var dbByPortal = dbPresets
+            .GroupBy(p => p.PortalName.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                g => g.Key,
+                g => new
+                {
+                    PortalName = g.First().PortalName,
+                    Platform = g.First().Platform.ToString(),
+                    Count = g.Count(),
+                    ImageTypes = g.Select(x => x.ImageType.ToString()).Distinct().OrderBy(x => x).ToArray()
+                },
+                StringComparer.OrdinalIgnoreCase);
+
+        JsonElement? statusJson = null;
+        var collectorPortals = new List<(Guid Id, string Name, string Platform, string? ReferenceUrl, string? Notes, bool Enabled, DateTime? LastAnalyzedAtUtc)>();
+        bool collectorReachable = false;
+        string? collectorWarning = null;
+
+        try
+        {
+            var client = _httpClientFactory.CreateClient();
+            var catalogBase = GetPresetsCatalogBaseUrl();
+            var token = MintInternalCatalogToken();
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(8));
+
+            using var statusReq = new HttpRequestMessage(HttpMethod.Get, $"{catalogBase}/api/v1/ai/status");
+            using var portalsReq = new HttpRequestMessage(HttpMethod.Get, $"{catalogBase}/api/v1/portals");
+            if (!string.IsNullOrWhiteSpace(token))
+            {
+                statusReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                portalsReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            }
+
+            var statusTask = client.SendAsync(statusReq, cts.Token);
+            var portalsTask = client.SendAsync(portalsReq, cts.Token);
+            await Task.WhenAll(statusTask, portalsTask);
+
+            using var statusResp = statusTask.Result;
+            using var portalsResp = portalsTask.Result;
+
+            if (statusResp.IsSuccessStatusCode)
+            {
+                collectorReachable = true;
+                var raw = await statusResp.Content.ReadAsStringAsync(cts.Token);
+                using var doc = JsonDocument.Parse(raw);
+                statusJson = doc.RootElement.Clone();
+            }
+            else
+            {
+                collectorWarning = $"PresetsCatalogApi status retornou HTTP {(int)statusResp.StatusCode}.";
+            }
+
+            if (portalsResp.IsSuccessStatusCode)
+            {
+                var rawP = await portalsResp.Content.ReadAsStringAsync(cts.Token);
+                using var docP = JsonDocument.Parse(rawP);
+                if (docP.RootElement.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in docP.RootElement.EnumerateArray())
+                    {
+                        var id = el.TryGetProperty("id", out var idEl) && Guid.TryParse(idEl.GetString(), out var g) ? g : Guid.Empty;
+                        var name = el.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? string.Empty) : string.Empty;
+                        var plat = el.TryGetProperty("platform", out var plEl) ? (plEl.GetString() ?? "Custom") : "Custom";
+                        var refUrl = el.TryGetProperty("referenceUrl", out var rEl) && rEl.ValueKind == JsonValueKind.String ? rEl.GetString() : null;
+                        var notes = el.TryGetProperty("notes", out var ntEl) && ntEl.ValueKind == JsonValueKind.String ? ntEl.GetString() : null;
+                        var enabled = !el.TryGetProperty("enabled", out var enEl) || enEl.ValueKind != JsonValueKind.False;
+                        DateTime? lastAt = el.TryGetProperty("lastAnalyzedAtUtc", out var laEl) && laEl.ValueKind == JsonValueKind.String && DateTime.TryParse(laEl.GetString(), out var dt)
+                            ? dt.ToUniversalTime()
+                            : null;
+                        if (!string.IsNullOrWhiteSpace(name))
+                            collectorPortals.Add((id, name, plat, refUrl, notes, enabled, lastAt));
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            collectorWarning = $"Coletor PresetsCatalogApi indisponível no momento: {ex.Message}";
+        }
+
+        // Mescla portais do coletor + portais já existentes no PostgreSQL
+        var merged = new List<object>();
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var cp in collectorPortals)
+        {
+            seenNames.Add(cp.Name);
+            dbByPortal.TryGetValue(cp.Name, out var dbInfo);
+            merged.Add(new
+            {
+                portalId = cp.Id == Guid.Empty ? (Guid?)null : cp.Id,
+                portalName = cp.Name,
+                platform = cp.Platform,
+                referenceUrl = cp.ReferenceUrl,
+                notes = cp.Notes,
+                enabled = cp.Enabled,
+                inCollector = true,
+                presetsCount = dbInfo?.Count ?? 0,
+                imageTypes = dbInfo?.ImageTypes ?? Array.Empty<string>(),
+                lastAnalyzedAtUtc = cp.LastAnalyzedAtUtc
+            });
+        }
+
+        foreach (var kv in dbByPortal.OrderBy(x => x.Value.PortalName))
+        {
+            if (seenNames.Contains(kv.Key)) continue;
+            merged.Add(new
+            {
+                portalId = (Guid?)null,
+                portalName = kv.Value.PortalName,
+                platform = kv.Value.Platform,
+                referenceUrl = (string?)null,
+                notes = "Presente no banco de dados",
+                enabled = true,
+                inCollector = false,
+                presetsCount = kv.Value.Count,
+                imageTypes = kv.Value.ImageTypes,
+                lastAnalyzedAtUtc = (DateTime?)null
+            });
+        }
+
+        return Ok(new
+        {
+            collectorReachable,
+            collectorWarning,
+            collectorStatus = statusJson,
+            serverUtc = DateTime.UtcNow,
+            totalPresetsInDb = dbPresets.Count,
+            ecommerces = merged,
+            availablePlatforms = Enum.GetNames<EcommercePlatform>()
+        });
+    }
+
+    [HttpPost("ecommerce")]
+    public async Task<IActionResult> AddEcommercePortal([FromBody] AddEcommercePortalRequest request, CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var name = (request.Name ?? string.Empty).Trim();
+        if (name.Length < 2 || name.Length > 80)
+            return BadRequest(new { message = "Informe um nome de e-commerce válido (entre 2 e 80 caracteres)." });
+
+        if (!Enum.TryParse<EcommercePlatform>(request.Platform, ignoreCase: true, out var platform))
+            platform = EcommercePlatform.Custom;
+
+        var referenceUrl = string.IsNullOrWhiteSpace(request.ReferenceUrl) ? null : request.ReferenceUrl.Trim();
+        if (referenceUrl is not null && !Uri.TryCreate(referenceUrl, UriKind.Absolute, out _))
+            return BadRequest(new { message = "A URL de referência deve ser uma URL válida (ex: https://...)." });
+
+        var notes = string.IsNullOrWhiteSpace(request.Notes) ? null : request.Notes.Trim();
+
+        // 1. Registra no PresetsCatalogApi para entrar na coleta automática e manual
+        Guid? collectorPortalId = null;
+        string? collectorNote = null;
+        try
+        {
+            var client = _httpClientFactory.CreateClient();
+            var catalogBase = GetPresetsCatalogBaseUrl();
+            var token = MintInternalCatalogToken();
+            var payload = JsonSerializer.Serialize(new
+            {
+                name,
+                platform = platform.ToString(),
+                referenceUrl,
+                notes
+            });
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{catalogBase}/api/v1/portals")
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(10));
+            using var resp = await client.SendAsync(req, cts.Token);
+            if (resp.IsSuccessStatusCode)
+            {
+                var raw = await resp.Content.ReadAsStringAsync(cts.Token);
+                using var doc = JsonDocument.Parse(raw);
+                if (doc.RootElement.TryGetProperty("id", out var idEl) && Guid.TryParse(idEl.GetString(), out var g))
+                    collectorPortalId = g;
+            }
+            else
+            {
+                collectorNote = $"Aviso ao registrar no coletor: HTTP {(int)resp.StatusCode}.";
+            }
+        }
+        catch (Exception ex)
+        {
+            collectorNote = $"Aviso ao registrar no coletor: {ex.Message}";
+        }
+
+        // 2. Cria presets iniciais no PostgreSQL para aparecer imediatamente na aba E-commerce (com suporte às 3 variações de Banner & Vertical)
+        int createdPresetsCount = 0;
+        if (request.CreateStarterPresets)
+        {
+            var alreadyExists = await _db.PlatformPresets
+                .AsNoTracking()
+                .AnyAsync(p => p.PortalName.ToLower() == name.ToLower(), ct);
+
+            if (!alreadyExists)
+            {
+                var starterPresets = new[]
+                {
+                    new PlatformPreset(
+                        name: $"{name} - Foto Principal (1:1)",
+                        platform: platform,
+                        targetDimensions: new Dimensions(1200, 1200),
+                        outputFormat: ImageFormat.Jpeg,
+                        quality: 92,
+                        backgroundColorHex: "#FFFFFF",
+                        isSystemDefault: true,
+                        imageType: PresetImageType.ProductMain,
+                        portalName: name,
+                        portalUrl: referenceUrl,
+                        formattingDescription: "Foto principal quadrada HD com enquadramento comercial."),
+                    new PlatformPreset(
+                        name: $"{name} - Galeria de Produto",
+                        platform: platform,
+                        targetDimensions: new Dimensions(1200, 1200),
+                        outputFormat: ImageFormat.WebP,
+                        quality: 90,
+                        backgroundColorHex: "#FFFFFF",
+                        isSystemDefault: true,
+                        imageType: PresetImageType.ProductGallery,
+                        portalName: name,
+                        portalUrl: referenceUrl,
+                        formattingDescription: "Imagem secundária de galeria otimizada para carregamento rápido."),
+                    new PlatformPreset(
+                        name: $"{name} - Banner da Loja",
+                        platform: platform,
+                        targetDimensions: new Dimensions(1920, 600),
+                        outputFormat: ImageFormat.WebP,
+                        quality: 90,
+                        isSystemDefault: true,
+                        imageType: PresetImageType.StoreBanner,
+                        portalName: name,
+                        portalUrl: referenceUrl,
+                        formattingDescription: "Banner horizontal (gera automaticamente 3 variações: Esquerda, Centro e Direita)."),
+                    new PlatformPreset(
+                        name: $"{name} - Capa Vertical / Vídeo",
+                        platform: platform,
+                        targetDimensions: new Dimensions(1080, 1920),
+                        outputFormat: ImageFormat.WebP,
+                        quality: 90,
+                        isSystemDefault: true,
+                        imageType: PresetImageType.VideoCover,
+                        portalName: name,
+                        portalUrl: referenceUrl,
+                        formattingDescription: "Capa vertical 9:16 (gera automaticamente 3 variações: Topo, Meio e Baixo).")
+                };
+
+                _db.PlatformPresets.AddRange(starterPresets);
+                await _db.SaveChangesAsync(ct);
+                createdPresetsCount = starterPresets.Length;
+            }
+        }
+
+        if (_cache is not null)
+            await _cache.RemoveByPrefixAsync("presets:", ct);
+
+        return Ok(new
+        {
+            added = true,
+            portalId = collectorPortalId,
+            portalName = name,
+            platform = platform.ToString(),
+            createdPresetsCount,
+            collectorNote,
+            message = $"E-commerce '{name}' adicionado com sucesso!"
+        });
+    }
+
+    [HttpDelete("ecommerce")]
+    public async Task<IActionResult> RemoveEcommercePortal(
+        [FromQuery] string portalName,
+        [FromQuery] Guid? portalId = null,
+        CancellationToken ct = default)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var normalized = (portalName ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(normalized))
+            return BadRequest(new { message = "Informe o nome do e-commerce a remover." });
+
+        // 1. Remove todos os presets deste portal no PostgreSQL
+        var presetsToDelete = await _db.PlatformPresets
+            .Where(p => p.PortalName.ToLower() == normalized.ToLower())
+            .ToListAsync(ct);
+
+        if (presetsToDelete.Count > 0)
+        {
+            _db.PlatformPresets.RemoveRange(presetsToDelete);
+            await _db.SaveChangesAsync(ct);
+        }
+
+        // 2. Remove do registro da PresetsCatalogApi para não ser recriado na próxima coleta automática
+        bool removedFromCollector = false;
+        try
+        {
+            var client = _httpClientFactory.CreateClient();
+            var catalogBase = GetPresetsCatalogBaseUrl();
+            var token = MintInternalCatalogToken();
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(TimeSpan.FromSeconds(8));
+
+            if (portalId.HasValue && portalId.Value != Guid.Empty)
+            {
+                using var delIdReq = new HttpRequestMessage(HttpMethod.Delete, $"{catalogBase}/api/v1/portals/{portalId.Value}");
+                if (!string.IsNullOrWhiteSpace(token))
+                    delIdReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+                using var respId = await client.SendAsync(delIdReq, cts.Token);
+                if (respId.IsSuccessStatusCode) removedFromCollector = true;
+            }
+
+            using var delNameReq = new HttpRequestMessage(HttpMethod.Delete, $"{catalogBase}/api/v1/portals/by-name/{Uri.EscapeDataString(normalized)}");
+            if (!string.IsNullOrWhiteSpace(token))
+                delNameReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            using var respName = await client.SendAsync(delNameReq, cts.Token);
+            if (respName.IsSuccessStatusCode) removedFromCollector = true;
+        }
+        catch
+        {
+            // Mantém remoção no banco mesmo se o coletor estiver reiniciando
+        }
+
+        if (_cache is not null)
+            await _cache.RemoveByPrefixAsync("presets:", ct);
+
+        return Ok(new
+        {
+            removed = true,
+            portalName = normalized,
+            removedPresetsCount = presetsToDelete.Count,
+            removedFromCollector,
+            message = $"E-commerce '{normalized}' removido ({presetsToDelete.Count} formato(s) excluído(s))."
+        });
+    }
+
+    [HttpPost("ecommerce/run-collector")]
+    public async Task<IActionResult> RunEcommerceCollector([FromBody] RunEcommerceCollectorRequest? request, CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        try
+        {
+            var client = _httpClientFactory.CreateClient();
+            client.Timeout = TimeSpan.FromMinutes(3);
+            var catalogBase = GetPresetsCatalogBaseUrl();
+            var token = MintInternalCatalogToken();
+
+            var payload = JsonSerializer.Serialize(new
+            {
+                portalId = request?.PortalId,
+                autoPublish = true
+            });
+
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{catalogBase}/api/v1/ai/analyze")
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrWhiteSpace(token))
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+            using var resp = await client.SendAsync(req, ct);
+            var rawBody = await resp.Content.ReadAsStringAsync(ct);
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                return StatusCode((int)resp.StatusCode, new
+                {
+                    message = $"Falha ao executar coleta de e-commerces (HTTP {(int)resp.StatusCode})."
+                });
+            }
+
+            if (_cache is not null)
+                await _cache.RemoveByPrefixAsync("presets:", ct);
+
+            using var doc = JsonDocument.Parse(rawBody);
+            return Ok(new
+            {
+                succeeded = true,
+                executedAtUtc = DateTime.UtcNow,
+                report = doc.RootElement.Clone(),
+                message = "Coleta de dados dos e-commerces executada com sucesso!"
+            });
+        }
+        catch (Exception ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new
+            {
+                message = $"Não foi possível executar o coletor de e-commerces: {ex.Message}"
+            });
         }
     }
 

@@ -17,7 +17,7 @@ builder.Services.Configure<AiCollectorOptions>(builder.Configuration.GetSection(
 builder.Services.Configure<JwtValidationOptions>(builder.Configuration.GetSection(JwtValidationOptions.SectionName));
 
 builder.Services.AddSingleton<IAiRuntimeConfig, AiRuntimeConfig>();
-builder.Services.AddSingleton<IPortalRegistry, PortalRegistry>();
+builder.Services.AddSingleton<IPortalRegistry>(_ => new PortalRegistry(Path.Combine(AppContext.BaseDirectory, "data", "portals-registry.json")));
 builder.Services.AddSingleton<IProposalStore, ProposalStore>();
 builder.Services.AddHttpClient<IMainApiClient, MainApiClient>();
 builder.Services.AddHttpClient<IAiPresetCollector, GeminiAiPresetCollector>();
@@ -161,7 +161,9 @@ aiGroup.MapGet("/status", (
         {
             enabled = scheduleState.Enabled,
             intervalDays = scheduleState.IntervalDays,
-            nextRunUtc = scheduleState.NextRunUtc
+            nextRunUtc = scheduleState.NextRunUtc,
+            lastRunUtc = scheduleState.LastRunUtc,
+            serverUtc = DateTime.UtcNow
         },
         portals = new
         {
@@ -193,12 +195,14 @@ aiGroup.MapPost("/config", (UpdateAiConfigRequest request, IAiRuntimeConfig aiCo
 aiGroup.MapPost("/analyze", async (
     AnalyzePortalsRequest? request,
     IAiCatalogOrchestrator orchestrator,
+    IScheduleState scheduleState,
     CancellationToken cancellationToken) =>
 {
     var report = await orchestrator.AnalyzeAsync(
         request?.PortalId,
         request?.AutoPublish ?? true,
         cancellationToken);
+    scheduleState.MarkRunCompleted(DateTime.UtcNow);
     return Results.Ok(report);
 }).RequireAuthorization("presets.write");
 
@@ -267,6 +271,12 @@ portalsGroup.MapPatch("/{id:guid}/toggle", (Guid id, IPortalRegistry registry) =
 portalsGroup.MapDelete("/{id:guid}", (Guid id, IPortalRegistry registry) =>
 {
     return registry.Remove(id) ? Results.NoContent() : Results.NotFound();
+}).RequireAuthorization("presets.write");
+
+portalsGroup.MapDelete("/by-name/{name}", (string name, IPortalRegistry registry) =>
+{
+    var removed = registry.RemoveByName(Uri.UnescapeDataString(name));
+    return Results.Ok(new { removedCount = removed });
 }).RequireAuthorization("presets.write");
 
 // Propostas geradas pela IA
