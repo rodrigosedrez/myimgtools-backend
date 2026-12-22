@@ -18,15 +18,18 @@ public class UsersController : ControllerBase
     private readonly IUserAccountRepository _userRepository;
     private readonly ICreditTransactionRepository _creditTransactionRepository;
     private readonly IPortalEmailService? _emailService;
+    private readonly IConfiguration? _configuration;
 
     public UsersController(
         IUserAccountRepository userRepository,
         ICreditTransactionRepository creditTransactionRepository,
-        IPortalEmailService? emailService = null)
+        IPortalEmailService? emailService = null,
+        IConfiguration? configuration = null)
     {
         _userRepository = userRepository;
         _creditTransactionRepository = creditTransactionRepository;
         _emailService = emailService;
+        _configuration = configuration;
     }
 
     public sealed record RegisterUserRequest(string Username, string Email, string Password);
@@ -547,25 +550,55 @@ public class UsersController : ControllerBase
         return false;
     }
 
-    private static UserAccountResponse ToResponse(UserAccount u) => new(
-        u.Id,
-        u.Username,
-        u.Email,
-        u.Role,
-        u.PlanTier,
-        u.PlanTier.ToRabbitMqPriority(),
-        u.CreditBalance,
-        u.PreferredTheme,
-        u.PreferredLocale,
-        u.IsAdmin,
-        HasAdminKey: u.IsAdmin && !string.IsNullOrWhiteSpace(u.AdminKeyHash),
-        AllowedScopes: u.GetScopesArray(),
-        IsActive: u.IsActive,
-        CreatedAtUtc: u.CreatedAtUtc,
-        GoogleConnected: !string.IsNullOrWhiteSpace(u.GoogleEmail),
-        GoogleEmail: u.GoogleEmail,
-        FacebookConnected: !string.IsNullOrWhiteSpace(u.FacebookEmail),
-        FacebookEmail: u.FacebookEmail);
+    private bool IsOfficialEnvAdmin(UserAccount u)
+    {
+        if (!u.IsActive) return false;
+        var envAdmins = _configuration?.GetSection("AdminBootstrap:Users").GetChildren().ToList();
+        if (envAdmins is null || envAdmins.Count == 0)
+            return u.IsAdmin;
+
+        var allowedEmails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allowedUsernames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var adm in envAdmins)
+        {
+            var e = adm["Email"]?.Trim();
+            var name = adm["Username"]?.Trim();
+            if (!string.IsNullOrWhiteSpace(e)) allowedEmails.Add(e);
+            if (!string.IsNullOrWhiteSpace(name)) allowedUsernames.Add(name);
+        }
+
+        if (allowedEmails.Count == 0 && allowedUsernames.Count == 0)
+            return u.IsAdmin;
+
+        return (!string.IsNullOrWhiteSpace(u.Email) && allowedEmails.Contains(u.Email.Trim()))
+            || (!string.IsNullOrWhiteSpace(u.GoogleEmail) && allowedEmails.Contains(u.GoogleEmail.Trim()))
+            || (!string.IsNullOrWhiteSpace(u.FacebookEmail) && allowedEmails.Contains(u.FacebookEmail.Trim()))
+            || (!string.IsNullOrWhiteSpace(u.Username) && allowedUsernames.Contains(u.Username.Trim()));
+    }
+
+    private UserAccountResponse ToResponse(UserAccount u)
+    {
+        var effectiveAdmin = IsOfficialEnvAdmin(u);
+        return new(
+            u.Id,
+            u.Username,
+            u.Email,
+            u.Role,
+            u.PlanTier,
+            u.PlanTier.ToRabbitMqPriority(),
+            u.CreditBalance,
+            u.PreferredTheme,
+            u.PreferredLocale,
+            effectiveAdmin,
+            HasAdminKey: effectiveAdmin && !string.IsNullOrWhiteSpace(u.AdminKeyHash),
+            AllowedScopes: u.GetScopesArray(),
+            IsActive: u.IsActive,
+            CreatedAtUtc: u.CreatedAtUtc,
+            GoogleConnected: !string.IsNullOrWhiteSpace(u.GoogleEmail),
+            GoogleEmail: u.GoogleEmail,
+            FacebookConnected: !string.IsNullOrWhiteSpace(u.FacebookEmail),
+            FacebookEmail: u.FacebookEmail);
+    }
 
     private static CreditTransactionResponse ToCreditResponse(CreditTransaction t) => new(
         t.Id,

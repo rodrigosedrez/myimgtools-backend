@@ -123,25 +123,59 @@ public sealed class AdminSettingsController : ControllerBase
         ])
     ];
 
-    private async Task<bool> IsAdminAuthorizedAsync(CancellationToken ct)
+    private bool IsEnvAdminMatch(string? email, string? username, string? googleEmail = null, string? facebookEmail = null)
     {
-        var suppliedKey = Request.Headers["X-Admin-Key"].FirstOrDefault();
-        if (!string.IsNullOrWhiteSpace(suppliedKey))
+        var envAdmins = _configuration.GetSection("AdminBootstrap:Users").GetChildren().ToList();
+        if (envAdmins.Count == 0)
+            return false;
+
+        var allowedEmails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allowedUsernames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var adm in envAdmins)
         {
-            var admin = await _userRepository.GetSingleAdminAsync(ct);
-            if (admin is not null && admin.IsActive && PasswordHasher.Verify(suppliedKey.Trim(), admin.AdminKeyHash))
-                return true;
+            var e = adm["Email"]?.Trim();
+            var u = adm["Username"]?.Trim();
+            if (!string.IsNullOrWhiteSpace(e)) allowedEmails.Add(e);
+            if (!string.IsNullOrWhiteSpace(u)) allowedUsernames.Add(u);
         }
 
-        if (User.Identity?.IsAuthenticated == true &&
-            string.Equals(User.FindFirstValue("is_admin"), "true", StringComparison.OrdinalIgnoreCase))
+        if (allowedEmails.Count == 0 && allowedUsernames.Count == 0)
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(email) && allowedEmails.Contains(email.Trim())) return true;
+        if (!string.IsNullOrWhiteSpace(googleEmail) && allowedEmails.Contains(googleEmail.Trim())) return true;
+        if (!string.IsNullOrWhiteSpace(facebookEmail) && allowedEmails.Contains(facebookEmail.Trim())) return true;
+        if (!string.IsNullOrWhiteSpace(username) && allowedUsernames.Contains(username.Trim())) return true;
+
+        return false;
+    }
+
+    private async Task<bool> IsAdminAuthorizedAsync(CancellationToken ct)
+    {
+        // Somente um dos dois administradores oficiais definidos no .env (AdminBootstrap:Users) pode acessar o menu de Configurações
+        if (User.Identity?.IsAuthenticated == true)
         {
-            var username = User.FindFirstValue(ClaimTypes.Name);
-            if (!string.IsNullOrWhiteSpace(username))
+            var claimName = User.FindFirstValue(ClaimTypes.Name);
+            var claimEmail = User.FindFirstValue(ClaimTypes.Email);
+            var claimId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+
+            UserAccount? user = null;
+            if (Guid.TryParse(claimId, out var userId))
+                user = await _userRepository.GetByIdAsync(userId, ct);
+            if (user is null && !string.IsNullOrWhiteSpace(claimEmail))
+                user = await _userRepository.GetByEmailAsync(claimEmail, ct);
+            if (user is null && !string.IsNullOrWhiteSpace(claimName))
+                user = await _userRepository.GetByUsernameAsync(claimName, ct);
+
+            if (user is not null && user.IsActive)
             {
-                var user = await _userRepository.GetByUsernameAsync(username, ct);
-                if (user is not null && user.IsAdmin && user.IsActive)
+                if (IsEnvAdminMatch(user.Email, user.Username, user.GoogleEmail, user.FacebookEmail))
                     return true;
+            }
+            else if (IsEnvAdminMatch(claimEmail, claimName))
+            {
+                return true;
             }
         }
 
