@@ -116,6 +116,8 @@ builder.Services.AddHttpClient<IStripeBillingService, StripeBillingService>(c =>
 builder.Services.Configure<GatewayOptions>(builder.Configuration.GetSection(GatewayOptions.SectionName));
 builder.Services.AddHttpClient("GatewayClient", c => c.Timeout = TimeSpan.FromSeconds(180));
 builder.Services.AddHttpClient("GatewayProbe", c => c.Timeout = TimeSpan.FromSeconds(4));
+builder.Services.AddSingleton<IPortalAdminSettingsService, PortalAdminSettingsService>();
+builder.Services.AddSingleton<IPortalEmailService, PortalEmailService>();
 
 var redisOptions = builder.Configuration.GetSection(RedisCacheOptions.SectionName).Get<RedisCacheOptions>()
     ?? new RedisCacheOptions();
@@ -276,7 +278,15 @@ using (var scope = app.Services.CreateScope())
         );
         CREATE INDEX IF NOT EXISTS "IX_FlyerTemplates_Category" ON "FlyerTemplates" ("Category");
         CREATE UNIQUE INDEX IF NOT EXISTS "IX_FlyerTemplates_LayoutSignatureHash" ON "FlyerTemplates" ("LayoutSignatureHash");
+        CREATE TABLE IF NOT EXISTS "PortalSettings" (
+            "Key" character varying(100) NOT NULL PRIMARY KEY,
+            "JsonValue" text NOT NULL,
+            "UpdatedAtUtc" timestamp with time zone NOT NULL
+        );
         """);
+
+    var portalSettings = app.Services.GetRequiredService<IPortalAdminSettingsService>();
+    await portalSettings.LoadFromDatabaseAsync();
 
     var userRepo = scope.ServiceProvider.GetRequiredService<IUserAccountRepository>();
     var creditTxRepo = scope.ServiceProvider.GetRequiredService<ICreditTransactionRepository>();

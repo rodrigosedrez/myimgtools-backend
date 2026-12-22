@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Globalization;
 using Domain.Enums;
 
 namespace Aplication.Billing;
@@ -46,7 +48,79 @@ public static class BillingCatalog
     public const string OfferCreditsMedium = "credits_pack_medium";
     public const string OfferCreditsLarge = "credits_pack_large";
 
-    public static IReadOnlyList<BillingOfferDto> GetOffers(BillingRegion region) => region switch
+    public sealed record OfferPriceOverride(decimal DisplayAmount, int CreditsGranted);
+
+    private static readonly ConcurrentDictionary<string, int> _serviceCostOverrides = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, OfferPriceOverride> _offerOverrides = new(StringComparer.OrdinalIgnoreCase);
+
+    public static void ApplyDynamicOverrides(
+        IReadOnlyDictionary<string, int>? serviceCosts,
+        IReadOnlyDictionary<string, OfferPriceOverride>? offerOverrides)
+    {
+        _serviceCostOverrides.Clear();
+        if (serviceCosts is not null)
+        {
+            foreach (var kv in serviceCosts)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value >= 0)
+                    _serviceCostOverrides[kv.Key.Trim()] = kv.Value;
+            }
+        }
+
+        _offerOverrides.Clear();
+        if (offerOverrides is not null)
+        {
+            foreach (var kv in offerOverrides)
+            {
+                if (!string.IsNullOrWhiteSpace(kv.Key) && kv.Value.DisplayAmount > 0 && kv.Value.CreditsGranted > 0)
+                    _offerOverrides[kv.Key.Trim()] = kv.Value;
+            }
+        }
+    }
+
+    private static string FormatOfferPrice(BillingRegion region, decimal amount, string? interval)
+    {
+        var suffix = interval == "month"
+            ? region switch { BillingRegion.BR => "/mês", BillingRegion.LATAM => "/mes", _ => "/mo" }
+            : string.Empty;
+
+        return region switch
+        {
+            BillingRegion.BR => $"R$ {amount.ToString("N2", new CultureInfo("pt-BR"))}{suffix}",
+            BillingRegion.LATAM => $"US$ {amount.ToString("N2", CultureInfo.InvariantCulture)}{suffix}",
+            _ => $"${amount.ToString("N2", CultureInfo.InvariantCulture)}{suffix}"
+        };
+    }
+
+    public static IReadOnlyList<BillingOfferDto> GetOffers(BillingRegion region)
+    {
+        var baseOffers = GetBaseOffers(region);
+        if (_offerOverrides.IsEmpty) return baseOffers;
+
+        var list = new List<BillingOfferDto>(baseOffers.Count);
+        foreach (var offer in baseOffers)
+        {
+            var key = $"{region}:{offer.Code}";
+            if (_offerOverrides.TryGetValue(key, out var ov))
+            {
+                var cents = (long)Math.Round(ov.DisplayAmount * 100m, MidpointRounding.AwayFromZero);
+                list.Add(offer with
+                {
+                    DisplayAmount = ov.DisplayAmount,
+                    UnitAmountCents = cents,
+                    FormattedPrice = FormatOfferPrice(region, ov.DisplayAmount, offer.BillingInterval),
+                    CreditsGranted = ov.CreditsGranted
+                });
+            }
+            else
+            {
+                list.Add(offer);
+            }
+        }
+        return list;
+    }
+
+    private static IReadOnlyList<BillingOfferDto> GetBaseOffers(BillingRegion region) => region switch
     {
         BillingRegion.BR =>
         [
@@ -260,7 +334,27 @@ public static class BillingCatalog
             string.Equals(o.Code, offerCode.Trim(), StringComparison.OrdinalIgnoreCase));
     }
 
-    public static IReadOnlyList<ServiceCreditCostDto> GetServiceCosts() =>
+    public static IReadOnlyList<ServiceCreditCostDto> GetServiceCosts()
+    {
+        var baseCosts = GetBaseServiceCosts();
+        if (_serviceCostOverrides.IsEmpty) return baseCosts;
+
+        var list = new List<ServiceCreditCostDto>(baseCosts.Count);
+        foreach (var item in baseCosts)
+        {
+            if (_serviceCostOverrides.TryGetValue(item.OperationCode, out var customCredits))
+            {
+                list.Add(item with { CreditsCost = customCredits });
+            }
+            else
+            {
+                list.Add(item);
+            }
+        }
+        return list;
+    }
+
+    private static IReadOnlyList<ServiceCreditCostDto> GetBaseServiceCosts() =>
     [
         new(
             OperationCode: "media.optimize",

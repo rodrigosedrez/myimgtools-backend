@@ -3,6 +3,7 @@ using Domain.Entities;
 using Domain.Enums;
 using Domain.Repositories;
 using MainApi.Security;
+using MainApi.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
@@ -16,13 +17,16 @@ public class UsersController : ControllerBase
 {
     private readonly IUserAccountRepository _userRepository;
     private readonly ICreditTransactionRepository _creditTransactionRepository;
+    private readonly IPortalEmailService? _emailService;
 
     public UsersController(
         IUserAccountRepository userRepository,
-        ICreditTransactionRepository creditTransactionRepository)
+        ICreditTransactionRepository creditTransactionRepository,
+        IPortalEmailService? emailService = null)
     {
         _userRepository = userRepository;
         _creditTransactionRepository = creditTransactionRepository;
+        _emailService = emailService;
     }
 
     public sealed record RegisterUserRequest(string Username, string Email, string Password);
@@ -507,6 +511,11 @@ public class UsersController : ControllerBase
                 entity.CreditBalance,
                 $"Créditos iniciais do plano {entity.PlanTier}");
             await _creditTransactionRepository.AddAsync(initialTx, cancellationToken);
+        }
+
+        if (_emailService is not null && !string.IsNullOrWhiteSpace(entity.Email))
+        {
+            _ = Task.Run(() => _emailService.SendWelcomeEmailAsync(entity.Email, entity.Username));
         }
 
         return CreatedAtAction(nameof(Me), new { id = entity.Id }, ToResponse(entity));
