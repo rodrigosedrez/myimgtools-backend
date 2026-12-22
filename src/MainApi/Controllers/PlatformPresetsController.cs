@@ -88,7 +88,7 @@ public class PlatformPresetsController : ApiControllerBase
     }
 
     [HttpGet("portal/{portalName}")]
-    [Authorize(Policy = OAuth2Scopes.PresetsRead)]
+    [AllowAnonymous]
     [ProducesResponseType(typeof(IReadOnlyList<PlatformPresetResponse>), StatusCodes.Status200OK)]
     public async Task<ActionResult<IReadOnlyList<PlatformPresetResponse>>> GetByPortalName(
         string portalName,
