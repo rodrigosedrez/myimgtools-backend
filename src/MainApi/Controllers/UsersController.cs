@@ -2,11 +2,13 @@ using System.Security.Claims;
 using Domain.Entities;
 using Domain.Enums;
 using Domain.Repositories;
+using Infrastructure.Context;
 using MainApi.Security;
 using MainApi.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
 
 namespace MainApi.Controllers;
 
@@ -19,17 +21,20 @@ public class UsersController : ControllerBase
     private readonly ICreditTransactionRepository _creditTransactionRepository;
     private readonly IPortalEmailService? _emailService;
     private readonly IConfiguration? _configuration;
+    private readonly AppDbContext? _db;
 
     public UsersController(
         IUserAccountRepository userRepository,
         ICreditTransactionRepository creditTransactionRepository,
         IPortalEmailService? emailService = null,
-        IConfiguration? configuration = null)
+        IConfiguration? configuration = null,
+        AppDbContext? db = null)
     {
         _userRepository = userRepository;
         _creditTransactionRepository = creditTransactionRepository;
         _emailService = emailService;
         _configuration = configuration;
+        _db = db;
     }
 
     public sealed record RegisterUserRequest(string Username, string Email, string Password);
@@ -309,8 +314,19 @@ public class UsersController : ControllerBase
         if (user is null)
             return NotFound();
 
+        var wasPaid = user.PlanTier == UserPlanTier.Paid;
         user.UpdatePlanTier(request.PlanTier);
         await _userRepository.UpdateAsync(user, cancellationToken);
+
+        // Usuários pagantes que deixam de pagar mantêm arquivos existentes na biblioteca por até 1 ano (365 dias)
+        if (wasPaid && request.PlanTier == UserPlanTier.Free && _db is not null)
+        {
+            var graceExpiry = DateTime.UtcNow.AddDays(BillingController.PaidPostCancelRetentionDays);
+            await _db.Database.ExecuteSqlInterpolatedAsync(
+                $"""UPDATE "UserLibraryItems" SET "ExpiresAtUtc" = {graceExpiry}, "UpdatedAtUtc" = {DateTime.UtcNow} WHERE "UserAccountId" = {user.Id} AND ("ExpiresAtUtc" IS NULL OR "ExpiresAtUtc" < {graceExpiry})""",
+                cancellationToken);
+        }
+
         return Ok(ToResponse(user));
     }
 

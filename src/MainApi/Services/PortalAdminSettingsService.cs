@@ -40,6 +40,9 @@ public sealed class PortalAdminConfig
 
     public Dictionary<string, BillingCatalog.OfferPriceOverride> OfferOverrides { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
+    public int MaxProjectsFree { get; set; } = 3;
+    public int MaxProjectsPaid { get; set; } = 30;
+
     public PortalEmailConfig Email { get; set; } = new();
 }
 

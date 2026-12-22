@@ -3,9 +3,12 @@ using System.Text.Json;
 using Aplication.Billing;
 using Domain.Enums;
 using Domain.Repositories;
+using Infrastructure.Context;
+using MainApi.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.EntityFrameworkCore;
 
 namespace MainApi.Controllers;
 
@@ -14,18 +17,26 @@ namespace MainApi.Controllers;
 [Produces("application/json")]
 public class BillingController : ControllerBase
 {
+    public const int PaidPostCancelRetentionDays = 365;
+
     private readonly IStripeBillingService _stripeService;
     private readonly IUserAccountRepository _userRepository;
     private readonly ICreditTransactionRepository _creditTransactionRepository;
+    private readonly IPortalAdminSettingsService? _adminSettings;
+    private readonly AppDbContext? _db;
 
     public BillingController(
         IStripeBillingService stripeService,
         IUserAccountRepository userRepository,
-        ICreditTransactionRepository creditTransactionRepository)
+        ICreditTransactionRepository creditTransactionRepository,
+        IPortalAdminSettingsService? adminSettings = null,
+        AppDbContext? db = null)
     {
         _stripeService = stripeService;
         _userRepository = userRepository;
         _creditTransactionRepository = creditTransactionRepository;
+        _adminSettings = adminSettings;
+        _db = db;
     }
 
     public sealed record CreateCheckoutRequest(
@@ -67,6 +78,20 @@ public class BillingController : ControllerBase
     public ActionResult<IReadOnlyList<ServiceCreditCostDto>> GetServiceCosts()
     {
         return Ok(BillingCatalog.GetServiceCosts());
+    }
+
+    // Limites públicos de projetos salvos e retenção da biblioteca (configuráveis pelo Admin)
+    [HttpGet("limits")]
+    [AllowAnonymous]
+    public IActionResult GetPortalLimits()
+    {
+        var cfg = _adminSettings?.GetCurrent();
+        return Ok(new
+        {
+            maxProjectsFree = cfg?.MaxProjectsFree ?? 3,
+            maxProjectsPaid = cfg?.MaxProjectsPaid ?? 30,
+            paidPostCancelRetentionDays = PaidPostCancelRetentionDays
+        });
     }
 
     // Cria sessão de Checkout na Stripe para assinatura Paid ou pacote avulso de créditos
@@ -317,7 +342,17 @@ public class BillingController : ControllerBase
         if (user is null || user.IsAdmin)
             return;
 
+        var wasPaid = user.PlanTier == UserPlanTier.Paid;
         user.UpdatePlanTier(UserPlanTier.Free);
         await _userRepository.UpdateAsync(user, cancellationToken);
+
+        // Usuários pagantes que cancelam/deixam de pagar mantêm seus arquivos da biblioteca por até 1 ano (365 dias)
+        if (wasPaid && _db is not null)
+        {
+            var graceExpiry = DateTime.UtcNow.AddDays(PaidPostCancelRetentionDays);
+            await _db.Database.ExecuteSqlInterpolatedAsync(
+                $"""UPDATE "UserLibraryItems" SET "ExpiresAtUtc" = {graceExpiry}, "UpdatedAtUtc" = {DateTime.UtcNow} WHERE "UserAccountId" = {user.Id} AND ("ExpiresAtUtc" IS NULL OR "ExpiresAtUtc" < {graceExpiry})""",
+                cancellationToken);
+        }
     }
 }

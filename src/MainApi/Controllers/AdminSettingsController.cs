@@ -57,6 +57,7 @@ public sealed class AdminSettingsController : ControllerBase
     public sealed record UpdateCostsRequest(Dictionary<string, int> ServiceCostOverrides);
     public sealed record OfferOverrideInput(string Region, string OfferCode, decimal DisplayAmount, int CreditsGranted);
     public sealed record UpdatePlansRequest(List<OfferOverrideInput> Offers);
+    public sealed record UpdateProjectLimitsRequest(int MaxProjectsFree, int MaxProjectsPaid);
     public sealed record UpdateEmailRequest(
         string ContactEmail,
         string SenderName,
@@ -216,6 +217,12 @@ public sealed class AdminSettingsController : ControllerBase
             aiFields,
             serviceCosts = BillingCatalog.GetServiceCosts(),
             offersByRegion,
+            projectLimits = new
+            {
+                maxProjectsFree = cfg.MaxProjectsFree,
+                maxProjectsPaid = cfg.MaxProjectsPaid,
+                paidPostCancelRetentionDays = BillingController.PaidPostCancelRetentionDays
+            },
             email = new
             {
                 cfg.Email.ContactEmail,
@@ -309,6 +316,31 @@ public sealed class AdminSettingsController : ControllerBase
                 ["US"] = BillingCatalog.GetOffers(BillingRegion.US),
                 ["LATAM"] = BillingCatalog.GetOffers(BillingRegion.LATAM)
             }
+        });
+    }
+
+    [HttpPut("project-limits")]
+    [AllowAnonymous]
+    public async Task<IActionResult> UpdateProjectLimits([FromBody] UpdateProjectLimitsRequest request, CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var freeMax = Math.Clamp(request.MaxProjectsFree, 1, 500);
+        var paidMax = Math.Clamp(request.MaxProjectsPaid, freeMax, 5000);
+
+        await _settingsService.UpdateAsync(cfg =>
+        {
+            cfg.MaxProjectsFree = freeMax;
+            cfg.MaxProjectsPaid = paidMax;
+        }, ct);
+
+        return Ok(new
+        {
+            saved = true,
+            maxProjectsFree = freeMax,
+            maxProjectsPaid = paidMax,
+            message = "Limites de projetos atualizados com sucesso."
         });
     }
 
