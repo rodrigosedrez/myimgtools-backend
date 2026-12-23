@@ -75,6 +75,15 @@ public class UserAccount : EntityBase
         MarkAsUpdated();
     }
 
+    public void UpdateIdentity(string? username, string? email)
+    {
+        if (!string.IsNullOrWhiteSpace(username))
+            Username = username.Trim();
+        if (!string.IsNullOrWhiteSpace(email))
+            Email = email.Trim().ToLowerInvariant();
+        MarkAsUpdated();
+    }
+
     public void UpdatePreferences(string? theme, string? locale = null)
     {
         if (!string.IsNullOrWhiteSpace(theme))

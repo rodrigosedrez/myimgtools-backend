@@ -97,6 +97,18 @@ public sealed class AdminSettingsController : ControllerBase
         string PreferredLocale = "pt-BR",
         bool SendWelcomeEmail = true);
 
+    public sealed record UpdateTestVisitorRequest(
+        string? Username = null,
+        string? Email = null,
+        string? PlanTier = null,
+        string? PreferredLocale = null,
+        bool? IsActive = null,
+        string? NewPassword = null);
+
+    public sealed record AddVisitorCreditsRequest(
+        int Amount,
+        string? Reason = null);
+
     public sealed record AddEcommercePortalRequest(
         string Name,
         string Platform = "Custom",
@@ -510,6 +522,14 @@ public sealed class AdminSettingsController : ControllerBase
                 $"Visitante de teste cadastrado pelo Admin ({plan})"), ct);
         }
 
+        // Registra o ID na lista de visitantes criados pelo Administrador
+        await _settingsService.UpdateAsync(cfg =>
+        {
+            cfg.TestVisitorIds ??= [];
+            if (!cfg.TestVisitorIds.Contains(account.Id))
+                cfg.TestVisitorIds.Add(account.Id);
+        }, ct);
+
         EmailSendResult? emailResult = null;
         if (request.SendWelcomeEmail)
         {
@@ -527,6 +547,212 @@ public sealed class AdminSettingsController : ControllerBase
             preferredLocale = account.PreferredLocale,
             welcomeEmailSent = emailResult?.Succeeded ?? false,
             welcomeEmailNote = emailResult?.Message
+        });
+    }
+
+    [HttpGet("test-visitors")]
+    public async Task<IActionResult> ListTestVisitors(CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var trackedIds = new HashSet<Guid>(_settingsService.GetCurrent().TestVisitorIds ?? []);
+
+        // Inclui também visitantes de teste cadastrados anteriormente via Configurações
+        var historicalIds = await _db.CreditTransactions
+            .AsNoTracking()
+            .Where(t => t.Reason.Contains("Visitante de teste cadastrado pelo Admin"))
+            .Select(t => t.UserAccountId)
+            .Distinct()
+            .ToListAsync(ct);
+
+        foreach (var hid in historicalIds)
+            trackedIds.Add(hid);
+
+        if (trackedIds.Count == 0)
+            return Ok(Array.Empty<object>());
+
+        var visitors = await _db.UserAccounts
+            .AsNoTracking()
+            .Where(u => trackedIds.Contains(u.Id))
+            .OrderByDescending(u => u.CreatedAtUtc)
+            .Select(u => new
+            {
+                u.Id,
+                u.Username,
+                u.Email,
+                planTier = u.PlanTier.ToString(),
+                u.CreditBalance,
+                u.PreferredLocale,
+                u.IsActive,
+                u.CreatedAtUtc
+            })
+            .ToListAsync(ct);
+
+        return Ok(visitors);
+    }
+
+    [HttpPut("test-visitors/{id:guid}")]
+    public async Task<IActionResult> UpdateTestVisitor(Guid id, [FromBody] UpdateTestVisitorRequest request, CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var user = await _userRepository.GetByIdAsync(id, ct);
+        if (user is null)
+            return NotFound(new { message = "Visitante não encontrado." });
+
+        if (IsEnvAdminMatch(user.Email, user.Username, user.GoogleEmail, user.FacebookEmail))
+            return Conflict(new { message = "Não é permitido alterar uma conta oficial de Administrador por este endpoint." });
+
+        var nextUsername = string.IsNullOrWhiteSpace(request.Username) ? user.Username : request.Username.Trim();
+        var nextEmail = string.IsNullOrWhiteSpace(request.Email) ? user.Email : request.Email.Trim().ToLowerInvariant();
+
+        if (nextUsername.Length < 3)
+            return BadRequest(new { message = "Nome de usuário deve ter pelo menos 3 caracteres." });
+        if (!nextEmail.Contains('@'))
+            return BadRequest(new { message = "Informe um e-mail válido." });
+
+        if (!string.Equals(nextUsername, user.Username, StringComparison.OrdinalIgnoreCase))
+        {
+            var existingByName = await _userRepository.GetByUsernameAsync(nextUsername, ct);
+            if (existingByName is not null && existingByName.Id != user.Id)
+                return Conflict(new { message = $"Usuário '{nextUsername}' já está em uso." });
+        }
+
+        if (!string.Equals(nextEmail, user.Email, StringComparison.OrdinalIgnoreCase))
+        {
+            var existingByEmail = await _userRepository.GetByEmailAsync(nextEmail, ct);
+            if (existingByEmail is not null && existingByEmail.Id != user.Id)
+                return Conflict(new { message = $"E-mail '{nextEmail}' já está em uso." });
+        }
+
+        user.UpdateIdentity(nextUsername, nextEmail);
+
+        if (!string.IsNullOrWhiteSpace(request.PlanTier))
+        {
+            var plan = string.Equals(request.PlanTier, "Paid", StringComparison.OrdinalIgnoreCase)
+                ? UserPlanTier.Paid
+                : UserPlanTier.Free;
+            user.UpdatePlanTier(plan);
+        }
+
+        if (!string.IsNullOrWhiteSpace(request.PreferredLocale) &&
+            request.PreferredLocale is "pt-BR" or "en-US" or "es-419")
+        {
+            user.UpdatePreferences(user.PreferredTheme, request.PreferredLocale);
+        }
+
+        if (request.IsActive.HasValue)
+            user.SetActive(request.IsActive.Value);
+
+        if (!string.IsNullOrWhiteSpace(request.NewPassword))
+        {
+            if (request.NewPassword.Trim().Length < 6)
+                return BadRequest(new { message = "A nova senha deve ter pelo menos 6 caracteres." });
+            user.UpdatePasswordHash(PasswordHasher.Hash(request.NewPassword.Trim()));
+        }
+
+        await _userRepository.UpdateAsync(user, ct);
+
+        return Ok(new
+        {
+            updated = true,
+            id = user.Id,
+            username = user.Username,
+            email = user.Email,
+            planTier = user.PlanTier.ToString(),
+            creditBalance = user.CreditBalance,
+            preferredLocale = user.PreferredLocale,
+            isActive = user.IsActive,
+            message = $"Perfil de '{user.Username}' atualizado com sucesso!"
+        });
+    }
+
+    [HttpPost("test-visitors/{id:guid}/credits")]
+    public async Task<IActionResult> AddTestVisitorCredits(Guid id, [FromBody] AddVisitorCreditsRequest request, CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        if (request.Amount <= 0 || request.Amount > 100000)
+            return BadRequest(new { message = "Informe uma quantidade de créditos entre 1 e 100.000." });
+
+        var user = await _userRepository.GetByIdAsync(id, ct);
+        if (user is null)
+            return NotFound(new { message = "Visitante não encontrado." });
+
+        var reason = string.IsNullOrWhiteSpace(request.Reason)
+            ? "Créditos adicionados pelo Administrador (Visitante Teste)"
+            : request.Reason.Trim();
+
+        var tx = user.AddCredits(request.Amount, CreditTransactionType.AdminAdjustment, reason);
+        await _userRepository.UpdateAsync(user, ct);
+        await _creditRepo.AddAsync(tx, ct);
+
+        return Ok(new
+        {
+            added = true,
+            id = user.Id,
+            username = user.Username,
+            addedAmount = request.Amount,
+            creditBalance = user.CreditBalance,
+            message = $"+{request.Amount} créditos adicionados para '{user.Username}' (novo saldo: {user.CreditBalance})."
+        });
+    }
+
+    [HttpDelete("test-visitors/{id:guid}")]
+    public async Task<IActionResult> DeleteTestVisitor(Guid id, CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var user = await _userRepository.GetByIdAsync(id, ct);
+        if (user is null)
+            return NotFound(new { message = "Visitante não encontrado." });
+
+        if (IsEnvAdminMatch(user.Email, user.Username, user.GoogleEmail, user.FacebookEmail))
+            return Conflict(new { message = "Não é permitido excluir uma conta oficial de Administrador." });
+
+        await using var dbTx = await _db.Database.BeginTransactionAsync(ct);
+        try
+        {
+            await _db.UserLibraryItems.Where(x => x.UserAccountId == id).ExecuteDeleteAsync(ct);
+            await _db.CreditTransactions.Where(x => x.UserAccountId == id).ExecuteDeleteAsync(ct);
+            await _db.PlatformPresets.Where(x => x.OwnerId == id && !x.IsSystemDefault).ExecuteDeleteAsync(ct);
+
+            var jobIds = await _db.ImageProcessingJobs
+                .Where(x => x.OwnerId == id)
+                .Select(x => x.Id)
+                .ToListAsync(ct);
+            if (jobIds.Count > 0)
+            {
+                await _db.ProcessedImages.Where(x => jobIds.Contains(x.ProcessingJobId)).ExecuteDeleteAsync(ct);
+                await _db.ImageProcessingJobs.Where(x => x.OwnerId == id).ExecuteDeleteAsync(ct);
+            }
+
+            await _db.MediaAssets.Where(x => x.OwnerId == id).ExecuteDeleteAsync(ct);
+            await _db.UserAccounts.Where(x => x.Id == id).ExecuteDeleteAsync(ct);
+
+            await dbTx.CommitAsync(ct);
+        }
+        catch
+        {
+            await dbTx.RollbackAsync(ct);
+            throw;
+        }
+
+        await _settingsService.UpdateAsync(cfg =>
+        {
+            cfg.TestVisitorIds?.RemoveAll(x => x == id);
+        }, ct);
+
+        return Ok(new
+        {
+            deleted = true,
+            id,
+            username = user.Username,
+            message = $"Conta de teste '{user.Username}' excluída permanentemente."
         });
     }
 
