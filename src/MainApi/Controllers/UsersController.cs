@@ -22,22 +22,26 @@ public class UsersController : ControllerBase
     private readonly IPortalEmailService? _emailService;
     private readonly IConfiguration? _configuration;
     private readonly AppDbContext? _db;
+    private readonly IPromoCodeService? _promoService;
 
     public UsersController(
         IUserAccountRepository userRepository,
         ICreditTransactionRepository creditTransactionRepository,
         IPortalEmailService? emailService = null,
         IConfiguration? configuration = null,
-        AppDbContext? db = null)
+        AppDbContext? db = null,
+        IPromoCodeService? promoService = null)
     {
         _userRepository = userRepository;
         _creditTransactionRepository = creditTransactionRepository;
         _emailService = emailService;
         _configuration = configuration;
         _db = db;
+        _promoService = promoService;
     }
 
-    public sealed record RegisterUserRequest(string Username, string Email, string Password);
+    public sealed record RegisterUserRequest(string Username, string Email, string Password, string? PromoCode = null, string? LocalIp = null);
+    public sealed record RedeemPromoCodeRequest(string Code, string? LocalIp = null);
     public sealed record AdminCreateUserRequest(string Username, string Email, string Password, bool IsAdmin = false, UserPlanTier PlanTier = UserPlanTier.Free, int? InitialCredits = null);
     public sealed record UpdateUserStatusRequest(bool IsActive);
     public sealed record UpdateUserPlanRequest(UserPlanTier PlanTier);
@@ -480,6 +484,82 @@ public class UsersController : ControllerBase
         await _creditTransactionRepository.AddAsync(tx, cancellationToken);
 
         return Ok(ToCreditResponse(tx));
+    }
+
+    [HttpGet("me/promo-status")]
+    [Authorize]
+    public async Task<IActionResult> GetMyPromoStatus(CancellationToken cancellationToken)
+    {
+        if (_promoService is null)
+            return Ok(new UserPromoStatusDto(false, null, 0, null, false, null));
+
+        var user = await ResolveAuthenticatedUserAsync(cancellationToken);
+        if (user is null)
+            return NotFound(new { message = "Usuário não encontrado." });
+
+        var status = await _promoService.GetUserStatusAsync(user.Id, cancellationToken);
+        return Ok(status);
+    }
+
+    [HttpPost("me/promo-code")]
+    [Authorize]
+    [EnableRateLimiting("auth")]
+    [Consumes("application/json")]
+    public async Task<IActionResult> RedeemMyPromoCode(
+        [FromBody] RedeemPromoCodeRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (_promoService is null)
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { message = "Serviço de códigos promocionais indisponível." });
+
+        var user = await ResolveAuthenticatedUserAsync(cancellationToken);
+        if (user is null)
+            return NotFound(new { message = "Usuário não encontrado." });
+
+        var publicIp = ExtractPublicIp();
+        var localIp = !string.IsNullOrWhiteSpace(request.LocalIp)
+            ? request.LocalIp
+            : Request.Headers["X-Client-Local-Ip"].FirstOrDefault();
+
+        var result = await _promoService.RedeemAsync(user.Id, request.Code, publicIp, localIp, cancellationToken);
+        if (!result.Succeeded)
+            return StatusCode(result.StatusCode, new { message = result.Message });
+
+        return Ok(new
+        {
+            redeemed = true,
+            code = result.Code,
+            promotionalCredits = result.CreditsGranted,
+            creditBalance = result.NewBalance,
+            message = result.Message
+        });
+    }
+
+    private string ExtractPublicIp()
+    {
+        var cfIp = Request.Headers["CF-Connecting-IP"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(cfIp)) return cfIp.Trim();
+        var xff = Request.Headers["X-Forwarded-For"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(xff)) return xff.Split(',')[0].Trim();
+        var xReal = Request.Headers["X-Real-IP"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(xReal)) return xReal.Trim();
+        return HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+    }
+
+    private async Task<UserAccount?> ResolveAuthenticatedUserAsync(CancellationToken ct)
+    {
+        var claimId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        var claimName = User.FindFirstValue(ClaimTypes.Name);
+        var claimEmail = User.FindFirstValue(ClaimTypes.Email);
+
+        UserAccount? user = null;
+        if (Guid.TryParse(claimId, out var userId))
+            user = await _userRepository.GetByIdAsync(userId, ct);
+        if (user is null && !string.IsNullOrWhiteSpace(claimName))
+            user = await _userRepository.GetByUsernameAsync(claimName, ct);
+        if (user is null && !string.IsNullOrWhiteSpace(claimEmail))
+            user = await _userRepository.GetByEmailAsync(claimEmail, ct);
+        return user;
     }
 
     // Exclusão permanente da própria conta pelo usuário autenticado (LGPD / GDPR)

@@ -118,6 +118,7 @@ builder.Services.AddHttpClient("GatewayClient", c => c.Timeout = TimeSpan.FromSe
 builder.Services.AddHttpClient("GatewayProbe", c => c.Timeout = TimeSpan.FromSeconds(4));
 builder.Services.AddSingleton<IPortalAdminSettingsService, PortalAdminSettingsService>();
 builder.Services.AddSingleton<IPortalEmailService, PortalEmailService>();
+builder.Services.AddSingleton<IPromoCodeService, PromoCodeService>();
 
 var redisOptions = builder.Configuration.GetSection(RedisCacheOptions.SectionName).Get<RedisCacheOptions>()
     ?? new RedisCacheOptions();
@@ -283,6 +284,31 @@ using (var scope = app.Services.CreateScope())
             "JsonValue" text NOT NULL,
             "UpdatedAtUtc" timestamp with time zone NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS "PromoCodes" (
+            "Id" uuid NOT NULL PRIMARY KEY,
+            "Code" character varying(64) NOT NULL,
+            "InfluencerName" character varying(120) NOT NULL,
+            "CreditsAmount" integer NOT NULL,
+            "MaxRedemptions" integer,
+            "TimesRedeemed" integer NOT NULL DEFAULT 0,
+            "IsActive" boolean NOT NULL DEFAULT true,
+            "ExpiresAtUtc" timestamp with time zone,
+            "CreatedAtUtc" timestamp with time zone NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS "IX_PromoCodes_Code" ON "PromoCodes" (UPPER("Code"));
+        CREATE TABLE IF NOT EXISTS "PromoCodeRedemptions" (
+            "Id" uuid NOT NULL PRIMARY KEY,
+            "PromoCodeId" uuid NOT NULL REFERENCES "PromoCodes" ("Id") ON DELETE CASCADE,
+            "Code" character varying(64) NOT NULL,
+            "UserAccountId" uuid NOT NULL REFERENCES "UserAccounts" ("Id") ON DELETE CASCADE,
+            "PublicIp" character varying(128) NOT NULL,
+            "LocalIp" character varying(128),
+            "CreditsGranted" integer NOT NULL,
+            "RedeemedAtUtc" timestamp with time zone NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS "IX_PromoCodeRedemptions_UserAccountId" ON "PromoCodeRedemptions" ("UserAccountId");
+        CREATE INDEX IF NOT EXISTS "IX_PromoCodeRedemptions_PublicIp" ON "PromoCodeRedemptions" (LOWER("PublicIp"));
+        CREATE INDEX IF NOT EXISTS "IX_PromoCodeRedemptions_LocalIp" ON "PromoCodeRedemptions" (LOWER("LocalIp")) WHERE "LocalIp" IS NOT NULL;
         """);
 
     var portalSettings = app.Services.GetRequiredService<IPortalAdminSettingsService>();

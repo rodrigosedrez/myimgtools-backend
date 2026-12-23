@@ -35,6 +35,7 @@ public sealed class AdminSettingsController : ControllerBase
     private readonly IOAuthTokenService _tokenService;
     private readonly OAuth2Options _oauthOptions;
     private readonly IRedisCacheService? _cache;
+    private readonly IPromoCodeService _promoService;
 
     public AdminSettingsController(
         IPortalAdminSettingsService settingsService,
@@ -46,6 +47,7 @@ public sealed class AdminSettingsController : ControllerBase
         IConfiguration configuration,
         IOAuthTokenService tokenService,
         IOptions<OAuth2Options> oauthOptions,
+        IPromoCodeService promoService,
         IRedisCacheService? cache = null)
     {
         _settingsService = settingsService;
@@ -57,6 +59,7 @@ public sealed class AdminSettingsController : ControllerBase
         _configuration = configuration;
         _tokenService = tokenService;
         _oauthOptions = oauthOptions.Value;
+        _promoService = promoService;
         _cache = cache;
     }
 
@@ -81,6 +84,12 @@ public sealed class AdminSettingsController : ControllerBase
         string Description,
         string CurrentPlan);
     public sealed record UpdateFeatureAccessRequest(Dictionary<string, string> FeaturePlanAccess);
+    public sealed record CreatePromoCodeRequest(
+        string Code,
+        string InfluencerName,
+        int CreditsAmount = 50,
+        int? MaxRedemptions = null,
+        DateTime? ExpiresAtUtc = null);
     public sealed record UpdateEmailRequest(
         string ContactEmail,
         string SenderName,
@@ -504,6 +513,70 @@ public sealed class AdminSettingsController : ControllerBase
             featureAccess = BuildResolvedFeatureAccessMap(_settingsService.GetCurrent().FeaturePlanAccess),
             message = "Permissões Free / Pro atualizadas com sucesso!"
         });
+    }
+
+    // ===== CÓDIGOS PROMOCIONAIS PARA INFLUENCIADORES (EXCLUSIVO ADMIN) =====
+    [HttpGet("promo-codes")]
+    public async Task<IActionResult> ListPromoCodes(CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var list = await _promoService.ListAllAsync(ct);
+        return Ok(list);
+    }
+
+    [HttpPost("promo-codes")]
+    public async Task<IActionResult> CreatePromoCode([FromBody] CreatePromoCodeRequest request, CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        try
+        {
+            var created = await _promoService.CreateAsync(
+                request.Code,
+                request.InfluencerName,
+                request.CreditsAmount,
+                request.MaxRedemptions,
+                request.ExpiresAtUtc,
+                ct);
+            return Ok(new { created = true, promo = created, message = $"Código '{created.Code}' criado (+{created.CreditsAmount} créditos promocionais)!" });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+    }
+
+    [HttpPatch("promo-codes/{id:guid}/toggle")]
+    public async Task<IActionResult> TogglePromoCode(Guid id, CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var updated = await _promoService.ToggleActiveAsync(id, ct);
+        if (updated is null)
+            return NotFound(new { message = "Código promocional não encontrado." });
+
+        return Ok(new { updated = true, promo = updated });
+    }
+
+    [HttpDelete("promo-codes/{id:guid}")]
+    public async Task<IActionResult> DeletePromoCode(Guid id, CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var removed = await _promoService.DeleteAsync(id, ct);
+        if (!removed)
+            return NotFound(new { message = "Código promocional não encontrado." });
+
+        return Ok(new { deleted = true, message = "Código promocional removido com sucesso." });
     }
 
     [HttpPut("email")]
