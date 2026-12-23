@@ -32,7 +32,7 @@ public sealed class PortalEmailService : IPortalEmailService
         _logger = logger;
     }
 
-    private (string Provider, string Host, int Port, string User, string Pass, bool UseSsl, string ReplyTo, string FromName, string CfAccountId, string CfToken, string CfWorkerUrl, string CfWorkerSecret) ResolveConfig()
+    private (string Provider, string Host, int Port, string User, string Pass, bool UseSsl, string ReplyTo, string FromName, string CfAccountId, string CfToken, string CfWorkerUrl, string CfWorkerSecret, string ResendApiKey) ResolveConfig()
     {
         var cfg = _settings.GetCurrent().Email;
 
@@ -59,22 +59,35 @@ public sealed class PortalEmailService : IPortalEmailService
         var cfWorkerUrl = (Environment.GetEnvironmentVariable("CLOUDFLARE_EMAIL_WORKER_URL") ?? string.Empty).Trim();
         var cfWorkerSecret = (Environment.GetEnvironmentVariable("CLOUDFLARE_EMAIL_WORKER_SECRET") ?? string.Empty).Trim();
 
+        var resendApiKey = !string.IsNullOrWhiteSpace(pass) && host.Contains("resend", StringComparison.OrdinalIgnoreCase)
+            ? pass.Trim()
+            : (Environment.GetEnvironmentVariable("RESEND_API_KEY") ?? string.Empty).Trim();
+
         var replyTo = string.IsNullOrWhiteSpace(cfg.ContactEmail) ? "hello@myimgtools.net" : cfg.ContactEmail.Trim();
         var name = string.IsNullOrWhiteSpace(cfg.SenderName) ? "MyImgTools" : cfg.SenderName.Trim();
 
-        // Se SMTP não tiver senha configurada mas o Cloudflare Email Worker estiver ativo, usa Cloudflare automaticamente
+        var hasResend = !string.IsNullOrWhiteSpace(resendApiKey);
         var hasWorker = !string.IsNullOrWhiteSpace(cfWorkerUrl) && !string.IsNullOrWhiteSpace(cfWorkerSecret);
-        var hasSmtp = !string.IsNullOrWhiteSpace(host) && !string.IsNullOrWhiteSpace(pass);
-        var provider = string.Equals(cfg.DeliveryProvider, "cloudflare", StringComparison.OrdinalIgnoreCase)
-            ? "cloudflare"
-            : (!hasSmtp && hasWorker ? "cloudflare" : "smtp");
+        var hasSmtp = !string.IsNullOrWhiteSpace(host) && !string.IsNullOrWhiteSpace(pass) && !host.Contains("resend", StringComparison.OrdinalIgnoreCase);
 
-        return (provider, host, port, user, pass, cfg.SmtpUseSsl, replyTo, name, cfAccountId, cfToken, cfWorkerUrl, cfWorkerSecret);
+        string provider;
+        if (hasResend)
+            provider = "resend";
+        else if (string.Equals(cfg.DeliveryProvider, "cloudflare", StringComparison.OrdinalIgnoreCase))
+            provider = "cloudflare";
+        else if (!hasSmtp && hasWorker)
+            provider = "cloudflare";
+        else
+            provider = "smtp";
+
+        return (provider, host, port, user, pass, cfg.SmtpUseSsl, replyTo, name, cfAccountId, cfToken, cfWorkerUrl, cfWorkerSecret, resendApiKey);
     }
 
     public bool IsSmtpConfigured()
     {
         var c = ResolveConfig();
+        if (c.Provider == "resend")
+            return !string.IsNullOrWhiteSpace(c.ResendApiKey);
         if (c.Provider == "cloudflare")
             return (!string.IsNullOrWhiteSpace(c.CfWorkerUrl) && !string.IsNullOrWhiteSpace(c.CfWorkerSecret))
                 || (!string.IsNullOrWhiteSpace(c.CfAccountId) && !string.IsNullOrWhiteSpace(c.CfToken));
@@ -110,6 +123,47 @@ public sealed class PortalEmailService : IPortalEmailService
     {
         var c = ResolveConfig();
         var htmlBody = BuildBrandedHtml(subject, body, c.ReplyTo, locale);
+
+        if (c.Provider == "resend")
+        {
+            var fromAddr = string.IsNullOrWhiteSpace(fromEmailOverride) ? c.ReplyTo : fromEmailOverride.Trim();
+            try
+            {
+                var client = _httpClientFactory.CreateClient();
+                client.Timeout = TimeSpan.FromSeconds(20);
+                var resendPayload = JsonSerializer.Serialize(new
+                {
+                    from = $"{c.FromName} <{fromAddr}>",
+                    to = new[] { toEmail.Trim() },
+                    reply_to = c.ReplyTo,
+                    subject,
+                    text = body,
+                    html = htmlBody
+                });
+
+                using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.resend.com/emails")
+                {
+                    Content = new StringContent(resendPayload, Encoding.UTF8, "application/json")
+                };
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", c.ResendApiKey);
+
+                using var resp = await client.SendAsync(req, ct);
+                var raw = await resp.Content.ReadAsStringAsync(ct);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    _logger.LogWarning("Resend API erro HTTP {Status} para {To}: {Body}", (int)resp.StatusCode, toEmail, raw);
+                    return new EmailSendResult(false, true, $"Resend retornou erro HTTP {(int)resp.StatusCode}: {raw}");
+                }
+
+                _logger.LogInformation("E-mail enviado via Resend ({From}) para {To}: {Subject}", fromAddr, toEmail, subject);
+                return new EmailSendResult(true, true, $"E-mail enviado via Resend ({fromAddr}) com sucesso!");
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Falha ao enviar e-mail via Resend para {To}", toEmail);
+                return new EmailSendResult(false, true, $"Falha Resend: {ex.Message}");
+            }
+        }
 
         if (c.Provider == "cloudflare")
         {
