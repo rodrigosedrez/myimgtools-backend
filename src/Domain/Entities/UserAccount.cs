@@ -16,6 +16,7 @@ public class UserAccount : EntityBase
     public int CreditBalance { get; private set; }
     public string PreferredTheme { get; private set; } = "dark";
     public string PreferredLocale { get; private set; } = "pt-BR";
+    public string? CreditRegionLocale { get; private set; }
     public string? GoogleEmail { get; private set; }
     public string? FacebookEmail { get; private set; }
     public bool IsActive { get; private set; } = true;
@@ -72,6 +73,16 @@ public class UserAccount : EntityBase
     public void UpdatePlanTier(UserPlanTier newPlan)
     {
         PlanTier = newPlan;
+        MarkAsUpdated();
+    }
+
+    public void BindCreditRegionLocale(string? locale)
+    {
+        if (string.IsNullOrWhiteSpace(locale)) return;
+        var norm = locale.Trim();
+        if (norm is not ("en-US" or "pt-BR" or "es-419"))
+            return;
+        CreditRegionLocale = norm;
         MarkAsUpdated();
     }
 

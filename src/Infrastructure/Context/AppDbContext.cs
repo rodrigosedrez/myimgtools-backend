@@ -201,6 +201,9 @@ public class AppDbContext : DbContext
                 .IsRequired()
                 .HasMaxLength(16);
 
+            entity.Property(x => x.CreditRegionLocale)
+                .HasMaxLength(16);
+
             entity.Property(x => x.GoogleEmail)
                 .HasMaxLength(200);
 

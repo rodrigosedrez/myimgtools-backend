@@ -271,6 +271,8 @@ public class BillingController : ControllerBase
         var creditsStr = metadata.TryGetProperty("credits", out var cEl) ? cEl.GetString() : null;
         var offerTypeStr = metadata.TryGetProperty("offer_type", out var oEl) ? oEl.GetString() : null;
         var offerCode = metadata.TryGetProperty("offer_code", out var ocEl) ? ocEl.GetString() : "stripe_checkout";
+        var regionStr = metadata.TryGetProperty("region", out var rEl) ? rEl.GetString() : null;
+        var paidLocale = BillingRegionExtensions.ParseOrDefault(regionStr).ToLocale();
 
         if (!Guid.TryParse(userIdStr, out var userId) || !int.TryParse(creditsStr, out var credits) || credits <= 0)
             return;
@@ -282,6 +284,9 @@ public class BillingController : ControllerBase
         var isSubscription = string.Equals(offerTypeStr, BillingOfferType.Subscription.ToString(), StringComparison.OrdinalIgnoreCase);
         if (isSubscription && user.PlanTier != UserPlanTier.Paid)
             user.UpdatePlanTier(UserPlanTier.Paid);
+
+        // Vincula os créditos pagos exclusivamente ao idioma/região em que o pagamento foi efetuado
+        user.BindCreditRegionLocale(paidLocale);
 
         var txType = isSubscription ? CreditTransactionType.SubscriptionGrant : CreditTransactionType.Purchase;
         var tx = user.AddCredits(credits, txType, $"Stripe {offerCode} ({sessionId})", externalRef);
@@ -311,6 +316,8 @@ public class BillingController : ControllerBase
 
         var userIdStr = metadata.TryGetProperty("user_id", out var uEl) ? uEl.GetString() : null;
         var creditsStr = metadata.TryGetProperty("credits", out var cEl) ? cEl.GetString() : null;
+        var regionStr = metadata.TryGetProperty("region", out var rEl) ? rEl.GetString() : null;
+        var paidLocale = BillingRegionExtensions.ParseOrDefault(regionStr).ToLocale();
 
         if (!Guid.TryParse(userIdStr, out var userId))
             return;
@@ -325,6 +332,8 @@ public class BillingController : ControllerBase
 
         if (user.PlanTier != UserPlanTier.Paid)
             user.UpdatePlanTier(UserPlanTier.Paid);
+
+        user.BindCreditRegionLocale(paidLocale);
 
         var tx = user.AddCredits(credits, CreditTransactionType.SubscriptionGrant, $"Renovação mensal Stripe ({invoiceId})", externalRef);
         await _userRepository.UpdateAsync(user, cancellationToken);

@@ -85,7 +85,8 @@ public class UsersController : ControllerBase
         bool GoogleConnected = false,
         string? GoogleEmail = null,
         bool FacebookConnected = false,
-        string? FacebookEmail = null);
+        string? FacebookEmail = null,
+        string? CreditRegionLocale = null);
 
     // Cadastro público de novos usuários comuns (nunca concede chave de Admin)
     [HttpPost("register")]
@@ -396,6 +397,38 @@ public class UsersController : ControllerBase
         var user = await _userRepository.GetByUsernameAsync(username, cancellationToken);
         if (user is null)
             return NotFound(new { message = "Usuário não encontrado." });
+
+        // Bloqueia uso de créditos pagos fora do idioma em que o serviço foi contratado/pago
+        if (!IsOfficialEnvAdmin(user) && !string.IsNullOrWhiteSpace(user.CreditRegionLocale))
+        {
+            var rawActiveLocale = Request.Headers["X-Active-Locale"].FirstOrDefault();
+            if (!string.IsNullOrWhiteSpace(rawActiveLocale))
+            {
+                var activeLocale = PortalEmailConfig.NormalizeLocale(rawActiveLocale);
+                if (!string.Equals(activeLocale, user.CreditRegionLocale, StringComparison.OrdinalIgnoreCase))
+                {
+                    var lockedLabel = user.CreditRegionLocale switch
+                    {
+                        "pt-BR" => "Português (BR)",
+                        "es-419" => "Español (LATAM)",
+                        _ => "English (US)"
+                    };
+                    var errMsg = activeLocale switch
+                    {
+                        "pt-BR" => $"Seus créditos pagos só podem ser utilizados no idioma em que o serviço foi pago ({lockedLabel}). Volte para {lockedLabel} para utilizá-los.",
+                        "es-419" => $"Tus créditos pagos solo pueden utilizarse en el idioma en que pagaste el servicio ({lockedLabel}). Vuelve a {lockedLabel} para usarlos.",
+                        _ => $"Your paid credits can only be used in the language where you paid for the service ({lockedLabel}). Switch back to {lockedLabel} to use them."
+                    };
+                    return StatusCode(StatusCodes.Status403Forbidden, new
+                    {
+                        error = "credit_locale_mismatch",
+                        lockedLocale = user.CreditRegionLocale,
+                        activeLocale,
+                        message = errMsg
+                    });
+                }
+            }
+        }
 
         if (!string.IsNullOrWhiteSpace(request.ExternalReference) &&
             await _creditTransactionRepository.ExistsByExternalReferenceAsync(request.ExternalReference, cancellationToken))
@@ -784,7 +817,8 @@ public class UsersController : ControllerBase
             GoogleConnected: !string.IsNullOrWhiteSpace(u.GoogleEmail),
             GoogleEmail: u.GoogleEmail,
             FacebookConnected: !string.IsNullOrWhiteSpace(u.FacebookEmail),
-            FacebookEmail: u.FacebookEmail);
+            FacebookEmail: u.FacebookEmail,
+            CreditRegionLocale: u.CreditRegionLocale);
     }
 
     private static CreditTransactionResponse ToCreditResponse(CreditTransaction t) => new(

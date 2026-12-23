@@ -193,6 +193,7 @@ using (var scope = app.Services.CreateScope())
     db.Database.ExecuteSqlRaw("""
         ALTER TABLE IF EXISTS "ProcessedImages" ADD COLUMN IF NOT EXISTS "ThumbnailStorageKey" character varying(500);
         ALTER TABLE IF EXISTS "ProcessedImages" ADD COLUMN IF NOT EXISTS "ZipArchiveStorageKey" character varying(500);
+        ALTER TABLE IF EXISTS "UserAccounts" ADD COLUMN IF NOT EXISTS "CreditRegionLocale" character varying(16);
         CREATE TABLE IF NOT EXISTS "UserAccounts" (
             "Id" uuid NOT NULL PRIMARY KEY,
             "Username" character varying(80) NOT NULL,
