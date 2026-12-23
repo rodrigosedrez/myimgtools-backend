@@ -513,7 +513,7 @@ public class UsersController : ControllerBase
         if (user is null)
             return NotFound(new { message = "Conta não encontrada." });
 
-        if (IsConfiguredEnvAdmin(user))
+        if (IsOfficialEnvAdmin(user))
             return Conflict(new { message = "Contas de Administrador definidas no servidor não podem ser autoexcluídas pelo painel." });
 
         if (!string.IsNullOrWhiteSpace(request?.Password) &&
@@ -540,7 +540,7 @@ public class UsersController : ControllerBase
                 .ToListAsync(cancellationToken);
             if (jobIds.Count > 0)
             {
-                await _db.ProcessedImages.Where(x => jobIds.Contains(x.JobId)).ExecuteDeleteAsync(cancellationToken);
+                await _db.ProcessedImages.Where(x => jobIds.Contains(x.ProcessingJobId)).ExecuteDeleteAsync(cancellationToken);
                 await _db.ImageProcessingJobs.Where(x => x.OwnerId == uid).ExecuteDeleteAsync(cancellationToken);
             }
 
