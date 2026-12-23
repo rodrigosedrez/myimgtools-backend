@@ -97,7 +97,7 @@ builder.Services.AddCors(options =>
         {
             policy.WithOrigins(configuredCorsOrigins)
                   .WithMethods("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
-                  .WithHeaders("Authorization", "Content-Type", "X-Admin-Key", "Accept", "Origin", "X-Requested-With")
+                  .WithHeaders("Authorization", "Content-Type", "X-Admin-Key", "X-Active-Locale", "X-Client-Local-Ip", "Accept", "Origin", "X-Requested-With")
                   .AllowCredentials()
                   .SetPreflightMaxAge(TimeSpan.FromMinutes(10))
                   .WithExposedHeaders("X-Cache", "X-Api-Version", "Content-Disposition");
