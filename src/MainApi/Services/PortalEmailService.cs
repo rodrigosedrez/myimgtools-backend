@@ -32,12 +32,9 @@ public sealed class PortalEmailService : IPortalEmailService
         _logger = logger;
     }
 
-    private (string Provider, string Host, int Port, string User, string Pass, bool UseSsl, string ReplyTo, string FromName, string CfAccountId, string CfToken) ResolveConfig()
+    private (string Provider, string Host, int Port, string User, string Pass, bool UseSsl, string ReplyTo, string FromName, string CfAccountId, string CfToken, string CfWorkerUrl, string CfWorkerSecret) ResolveConfig()
     {
         var cfg = _settings.GetCurrent().Email;
-        var provider = string.Equals(cfg.DeliveryProvider, "cloudflare", StringComparison.OrdinalIgnoreCase)
-            ? "cloudflare"
-            : "smtp";
 
         var host = !string.IsNullOrWhiteSpace(cfg.SmtpHost)
             ? cfg.SmtpHost.Trim()
@@ -59,16 +56,28 @@ public sealed class PortalEmailService : IPortalEmailService
             ? cfg.CloudflareEmailApiToken.Trim()
             : (Environment.GetEnvironmentVariable("CLOUDFLARE_EMAIL_API_TOKEN") ?? string.Empty).Trim();
 
+        var cfWorkerUrl = (Environment.GetEnvironmentVariable("CLOUDFLARE_EMAIL_WORKER_URL") ?? string.Empty).Trim();
+        var cfWorkerSecret = (Environment.GetEnvironmentVariable("CLOUDFLARE_EMAIL_WORKER_SECRET") ?? string.Empty).Trim();
+
         var replyTo = string.IsNullOrWhiteSpace(cfg.ContactEmail) ? "hello@myimgtools.net" : cfg.ContactEmail.Trim();
         var name = string.IsNullOrWhiteSpace(cfg.SenderName) ? "MyImgTools" : cfg.SenderName.Trim();
-        return (provider, host, port, user, pass, cfg.SmtpUseSsl, replyTo, name, cfAccountId, cfToken);
+
+        // Se SMTP não tiver senha configurada mas o Cloudflare Email Worker estiver ativo, usa Cloudflare automaticamente
+        var hasWorker = !string.IsNullOrWhiteSpace(cfWorkerUrl) && !string.IsNullOrWhiteSpace(cfWorkerSecret);
+        var hasSmtp = !string.IsNullOrWhiteSpace(host) && !string.IsNullOrWhiteSpace(pass);
+        var provider = string.Equals(cfg.DeliveryProvider, "cloudflare", StringComparison.OrdinalIgnoreCase)
+            ? "cloudflare"
+            : (!hasSmtp && hasWorker ? "cloudflare" : "smtp");
+
+        return (provider, host, port, user, pass, cfg.SmtpUseSsl, replyTo, name, cfAccountId, cfToken, cfWorkerUrl, cfWorkerSecret);
     }
 
     public bool IsSmtpConfigured()
     {
         var c = ResolveConfig();
         if (c.Provider == "cloudflare")
-            return !string.IsNullOrWhiteSpace(c.CfAccountId) && !string.IsNullOrWhiteSpace(c.CfToken);
+            return (!string.IsNullOrWhiteSpace(c.CfWorkerUrl) && !string.IsNullOrWhiteSpace(c.CfWorkerSecret))
+                || (!string.IsNullOrWhiteSpace(c.CfAccountId) && !string.IsNullOrWhiteSpace(c.CfToken));
         return !string.IsNullOrWhiteSpace(c.Host) && !string.IsNullOrWhiteSpace(c.Pass);
     }
 
@@ -104,17 +113,61 @@ public sealed class PortalEmailService : IPortalEmailService
 
         if (c.Provider == "cloudflare")
         {
+            var fromAddr = string.IsNullOrWhiteSpace(fromEmailOverride) ? c.ReplyTo : fromEmailOverride.Trim();
+
+            // 1. Preferencial: Cloudflare Email Worker dedicado (binding nativo env.EMAIL.send)
+            if (!string.IsNullOrWhiteSpace(c.CfWorkerUrl) && !string.IsNullOrWhiteSpace(c.CfWorkerSecret))
+            {
+                try
+                {
+                    var client = _httpClientFactory.CreateClient();
+                    client.Timeout = TimeSpan.FromSeconds(20);
+                    var workerPayload = JsonSerializer.Serialize(new
+                    {
+                        to = toEmail.Trim(),
+                        fromEmail = fromAddr,
+                        fromName = c.FromName,
+                        replyTo = c.ReplyTo,
+                        subject,
+                        text = body,
+                        html = htmlBody
+                    });
+
+                    using var req = new HttpRequestMessage(HttpMethod.Post, c.CfWorkerUrl)
+                    {
+                        Content = new StringContent(workerPayload, Encoding.UTF8, "application/json")
+                    };
+                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", c.CfWorkerSecret);
+
+                    using var resp = await client.SendAsync(req, ct);
+                    var raw = await resp.Content.ReadAsStringAsync(ct);
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        _logger.LogWarning("Cloudflare Email Worker erro HTTP {Status} para {To}: {Body}", (int)resp.StatusCode, toEmail, raw);
+                        return new EmailSendResult(false, true, $"Cloudflare Email Worker erro HTTP {(int)resp.StatusCode}: {raw}");
+                    }
+
+                    _logger.LogInformation("E-mail enviado via Cloudflare Email Worker ({From}) para {To}: {Subject}", fromAddr, toEmail, subject);
+                    return new EmailSendResult(true, true, $"E-mail enviado via Cloudflare Email Worker ({fromAddr}) com sucesso!");
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Falha ao enviar e-mail via Cloudflare Email Worker para {To}", toEmail);
+                    return new EmailSendResult(false, true, $"Falha Cloudflare Email Worker: {ex.Message}");
+                }
+            }
+
+            // 2. Alternativa: Cloudflare Email Sending REST API (Account ID + API Token)
             if (string.IsNullOrWhiteSpace(c.CfAccountId) || string.IsNullOrWhiteSpace(c.CfToken))
             {
                 return new EmailSendResult(
                     false,
                     false,
-                    "Configure o Cloudflare Account ID e o API Token de Email Sending na aba Configurações para disparar via Cloudflare.");
+                    "Configure o Cloudflare Email Worker ou o Account ID + API Token de Email Sending na aba Configurações para disparar via Cloudflare.");
             }
 
             try
             {
-                var fromAddr = string.IsNullOrWhiteSpace(fromEmailOverride) ? c.ReplyTo : fromEmailOverride.Trim();
                 var client = _httpClientFactory.CreateClient();
                 var url = $"https://api.cloudflare.com/client/v4/accounts/{Uri.EscapeDataString(c.CfAccountId)}/email/sending/send";
                 var payload = JsonSerializer.Serialize(new

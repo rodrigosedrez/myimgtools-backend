@@ -177,6 +177,9 @@ services:
       SocialAuth__FacebookAppSecret: ${FACEBOOK_APP_SECRET:-}
       SocialAuth__FacebookRedirectUri: ${FACEBOOK_REDIRECT_URI}
       Cors__AllowedOrigins: ${CORS_ALLOWED_ORIGINS}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      CLOUDFLARE_EMAIL_WORKER_URL: ${CLOUDFLARE_EMAIL_WORKER_URL:-}
+      CLOUDFLARE_EMAIL_WORKER_SECRET: ${CLOUDFLARE_EMAIL_WORKER_SECRET:-}
     networks:
       - myimgtools_net
 

@@ -7,7 +7,7 @@ namespace MainApi.Services;
 
 public sealed class PortalEmailConfig
 {
-    public string DeliveryProvider { get; set; } = "smtp"; // "smtp" | "cloudflare"
+    public string DeliveryProvider { get; set; } = "cloudflare"; // "cloudflare" | "smtp"
     public string ContactEmail { get; set; } = "hello@myimgtools.net";
     public string WelcomeFromEmail { get; set; } = "welcome@myimgtools.net";
     public string PromoFromEmail { get; set; } = "promo@myimgtools.net";
@@ -56,7 +56,7 @@ public sealed class PortalEmailConfig
     public string SmtpUser { get; set; } = "rodrigomyimgtools@outlook.com";
     public string SmtpPassword { get; set; } = string.Empty;
     public bool SmtpUseSsl { get; set; } = true;
-    public string CloudflareAccountId { get; set; } = string.Empty;
+    public string CloudflareAccountId { get; set; } = "7506213f3a93cadd1a42b4aea0d5026b";
     public string CloudflareEmailApiToken { get; set; } = string.Empty;
 
     public static string NormalizeLocale(string? locale)
