@@ -108,7 +108,19 @@ public sealed class AdminSettingsController : ControllerBase
         string? PromoFromEmail = null,
         string? ForwardingDestinationEmail = null,
         string? CloudflareAccountId = null,
-        string? CloudflareEmailApiToken = null);
+        string? CloudflareEmailApiToken = null,
+        string? WelcomeSubjectPtBr = null,
+        string? WelcomeBodyPtBr = null,
+        string? WelcomeSubjectEnUs = null,
+        string? WelcomeBodyEnUs = null,
+        string? WelcomeSubjectEs419 = null,
+        string? WelcomeBodyEs419 = null,
+        string? PromoSubjectPtBr = null,
+        string? PromoBodyPtBr = null,
+        string? PromoSubjectEnUs = null,
+        string? PromoBodyEnUs = null,
+        string? PromoSubjectEs419 = null,
+        string? PromoBodyEs419 = null);
 
     public sealed record GenerateAiEmailRequest(
         string? Goal,
@@ -116,7 +128,17 @@ public sealed class AdminSettingsController : ControllerBase
         string? Tone,
         string? Prompt);
 
-    public sealed record SendCampaignRequest(string? TestEmail, string? Subject, string? Body);
+    public sealed record SendCampaignRequest(
+        string? TestEmail,
+        string? Subject,
+        string? Body,
+        string? Locale = null,
+        string? SubjectPtBr = null,
+        string? BodyPtBr = null,
+        string? SubjectEnUs = null,
+        string? BodyEnUs = null,
+        string? SubjectEs419 = null,
+        string? BodyEs419 = null);
 
     public sealed record CreateTestVisitorRequest(
         string Username,
@@ -373,8 +395,20 @@ public sealed class AdminSettingsController : ControllerBase
                 cfg.Email.AutoSendWelcomeEmail,
                 cfg.Email.WelcomeSubject,
                 cfg.Email.WelcomeBody,
+                cfg.Email.WelcomeSubjectPtBr,
+                cfg.Email.WelcomeBodyPtBr,
+                cfg.Email.WelcomeSubjectEnUs,
+                cfg.Email.WelcomeBodyEnUs,
+                cfg.Email.WelcomeSubjectEs419,
+                cfg.Email.WelcomeBodyEs419,
                 cfg.Email.PromoSubject,
                 cfg.Email.PromoBody,
+                cfg.Email.PromoSubjectPtBr,
+                cfg.Email.PromoBodyPtBr,
+                cfg.Email.PromoSubjectEnUs,
+                cfg.Email.PromoBodyEnUs,
+                cfg.Email.PromoSubjectEs419,
+                cfg.Email.PromoBodyEs419,
                 cfg.Email.SmtpHost,
                 cfg.Email.SmtpPort,
                 cfg.Email.SmtpUser,
@@ -619,10 +653,23 @@ public sealed class AdminSettingsController : ControllerBase
                 cfg.Email.ForwardingDestinationEmail = request.ForwardingDestinationEmail.Trim();
             cfg.Email.SenderName = string.IsNullOrWhiteSpace(request.SenderName) ? "MyImgTools" : request.SenderName.Trim();
             cfg.Email.AutoSendWelcomeEmail = request.AutoSendWelcomeEmail;
-            cfg.Email.WelcomeSubject = request.WelcomeSubject ?? cfg.Email.WelcomeSubject;
-            cfg.Email.WelcomeBody = request.WelcomeBody ?? cfg.Email.WelcomeBody;
-            cfg.Email.PromoSubject = request.PromoSubject ?? cfg.Email.PromoSubject;
-            cfg.Email.PromoBody = request.PromoBody ?? cfg.Email.PromoBody;
+            if (!string.IsNullOrWhiteSpace(request.WelcomeSubjectPtBr)) cfg.Email.WelcomeSubjectPtBr = request.WelcomeSubjectPtBr;
+            if (!string.IsNullOrWhiteSpace(request.WelcomeBodyPtBr)) cfg.Email.WelcomeBodyPtBr = request.WelcomeBodyPtBr;
+            if (!string.IsNullOrWhiteSpace(request.WelcomeSubjectEnUs)) cfg.Email.WelcomeSubjectEnUs = request.WelcomeSubjectEnUs;
+            if (!string.IsNullOrWhiteSpace(request.WelcomeBodyEnUs)) cfg.Email.WelcomeBodyEnUs = request.WelcomeBodyEnUs;
+            if (!string.IsNullOrWhiteSpace(request.WelcomeSubjectEs419)) cfg.Email.WelcomeSubjectEs419 = request.WelcomeSubjectEs419;
+            if (!string.IsNullOrWhiteSpace(request.WelcomeBodyEs419)) cfg.Email.WelcomeBodyEs419 = request.WelcomeBodyEs419;
+            cfg.Email.WelcomeSubject = !string.IsNullOrWhiteSpace(request.WelcomeSubjectEnUs) ? request.WelcomeSubjectEnUs : (request.WelcomeSubject ?? cfg.Email.WelcomeSubject);
+            cfg.Email.WelcomeBody = !string.IsNullOrWhiteSpace(request.WelcomeBodyEnUs) ? request.WelcomeBodyEnUs : (request.WelcomeBody ?? cfg.Email.WelcomeBody);
+
+            if (!string.IsNullOrWhiteSpace(request.PromoSubjectPtBr)) cfg.Email.PromoSubjectPtBr = request.PromoSubjectPtBr;
+            if (!string.IsNullOrWhiteSpace(request.PromoBodyPtBr)) cfg.Email.PromoBodyPtBr = request.PromoBodyPtBr;
+            if (!string.IsNullOrWhiteSpace(request.PromoSubjectEnUs)) cfg.Email.PromoSubjectEnUs = request.PromoSubjectEnUs;
+            if (!string.IsNullOrWhiteSpace(request.PromoBodyEnUs)) cfg.Email.PromoBodyEnUs = request.PromoBodyEnUs;
+            if (!string.IsNullOrWhiteSpace(request.PromoSubjectEs419)) cfg.Email.PromoSubjectEs419 = request.PromoSubjectEs419;
+            if (!string.IsNullOrWhiteSpace(request.PromoBodyEs419)) cfg.Email.PromoBodyEs419 = request.PromoBodyEs419;
+            cfg.Email.PromoSubject = !string.IsNullOrWhiteSpace(request.PromoSubjectPtBr) ? request.PromoSubjectPtBr : (request.PromoSubject ?? cfg.Email.PromoSubject);
+            cfg.Email.PromoBody = !string.IsNullOrWhiteSpace(request.PromoBodyPtBr) ? request.PromoBodyPtBr : (request.PromoBody ?? cfg.Email.PromoBody);
             cfg.Email.SmtpHost = (request.SmtpHost ?? string.Empty).Trim();
             cfg.Email.SmtpPort = request.SmtpPort > 0 ? request.SmtpPort : 587;
             cfg.Email.SmtpUser = (request.SmtpUser ?? string.Empty).Trim();
@@ -645,16 +692,12 @@ public sealed class AdminSettingsController : ControllerBase
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
 
         var goal = string.IsNullOrWhiteSpace(request.Goal) ? "promo" : request.Goal.Trim().ToLowerInvariant();
-        var locale = request.Locale is "pt-BR" or "en-US" or "es-419" ? request.Locale : "en-US";
+        var rawLocale = (request.Locale ?? "all").Trim();
+        var isAllLocales = string.Equals(rawLocale, "all", StringComparison.OrdinalIgnoreCase);
+        var locale = rawLocale is "pt-BR" or "en-US" or "es-419" ? rawLocale : "en-US";
         var tone = string.IsNullOrWhiteSpace(request.Tone) ? "friendly-professional" : request.Tone.Trim();
         var userPrompt = (request.Prompt ?? string.Empty).Trim();
 
-        var langName = locale switch
-        {
-            "pt-BR" => "Portuguese (Brazil)",
-            "es-419" => "Spanish (Latin America)",
-            _ => "English (US)"
-        };
         var goalDesc = goal switch
         {
             "welcome" => "Welcome email sent immediately after a new user signs up to MyImgTools",
@@ -672,19 +715,53 @@ public sealed class AdminSettingsController : ControllerBase
             try
             {
                 var client = _httpClientFactory.CreateClient();
-                client.Timeout = TimeSpan.FromSeconds(30);
+                client.Timeout = TimeSpan.FromSeconds(35);
 
-                var systemInstruction =
-                    $"You are a senior SaaS lifecycle & email copywriter for MyImgTools (https://myimgtools.net), " +
-                    $"an all-in-one AI visual studio for E-commerce product packs, YouTube/Reels Thumbnails, Flyers, Social Media videos/audio, and Image Format conversion. " +
-                    $"Write in {langName}. Tone: {tone}. Goal: {goalDesc}. " +
-                    $"Use the exact placeholders {{{{username}}}} for the recipient name and {{{{contactEmail}}}} for the reply/contact email. " +
-                    $"Keep the email concise, scannable, persuasive, and free of spammy all-caps. " +
-                    $"Return ONLY a valid JSON object with two string keys: \"subject\" and \"body\" (plain text with line breaks, no markdown code fences).";
+                string systemInstruction;
+                string fullPrompt;
 
-                var fullPrompt = string.IsNullOrWhiteSpace(userPrompt)
-                    ? $"Create a high-converting {goalDesc} in {langName}."
-                    : $"Brief / campaign details from the founder:\n{userPrompt}\n\nGenerate the email subject and body in {langName}.";
+                if (isAllLocales)
+                {
+                    systemInstruction =
+                        $"You are a senior multilingual SaaS email copywriter for MyImgTools (https://myimgtools.net), " +
+                        $"an all-in-one AI visual studio for E-commerce product packs, YouTube/Reels Thumbnails, Flyers, Social Media videos/audio, and Image Format conversion. " +
+                        $"Tone: {tone}. Goal: {goalDesc}. " +
+                        $"Generate native, idiomatic versions in ALL THREE languages: Portuguese (Brazil) [pt-BR], English (US) [en-US], and Spanish (Latin America) [es-419]. " +
+                        $"Use the exact placeholders {{{{username}}}} and {{{{contactEmail}}}} in every language. " +
+                        $"Use https://myimgtools.net/ptbr for pt-BR, https://myimgtools.net/eng for en-US, and https://myimgtools.net/esp for es-419. " +
+                        $"Return ONLY a valid JSON object with keys \"pt-BR\", \"en-US\", \"es-419\", where each value is an object with \"subject\" and \"body\" strings (plain text with line breaks, no markdown fences).";
+
+                    fullPrompt = string.IsNullOrWhiteSpace(userPrompt)
+                        ? $"Create a high-converting {goalDesc} in pt-BR, en-US, and es-419."
+                        : $"Brief / campaign details from the founder:\n{userPrompt}\n\nGenerate the email subject and body in pt-BR, en-US, and es-419.";
+                }
+                else
+                {
+                    var langName = locale switch
+                    {
+                        "pt-BR" => "Portuguese (Brazil)",
+                        "es-419" => "Spanish (Latin America)",
+                        _ => "English (US)"
+                    };
+                    var langUrl = locale switch
+                    {
+                        "pt-BR" => "https://myimgtools.net/ptbr",
+                        "es-419" => "https://myimgtools.net/esp",
+                        _ => "https://myimgtools.net/eng"
+                    };
+
+                    systemInstruction =
+                        $"You are a senior SaaS lifecycle & email copywriter for MyImgTools ({langUrl}), " +
+                        $"an all-in-one AI visual studio for E-commerce product packs, YouTube/Reels Thumbnails, Flyers, Social Media videos/audio, and Image Format conversion. " +
+                        $"Write in {langName}. Tone: {tone}. Goal: {goalDesc}. " +
+                        $"Use the exact placeholders {{{{username}}}} for the recipient name and {{{{contactEmail}}}} for the reply/contact email. " +
+                        $"Keep the email concise, scannable, persuasive, and free of spammy all-caps. " +
+                        $"Return ONLY a valid JSON object with two string keys: \"subject\" and \"body\" (plain text with line breaks, no markdown code fences).";
+
+                    fullPrompt = string.IsNullOrWhiteSpace(userPrompt)
+                        ? $"Create a high-converting {goalDesc} in {langName}."
+                        : $"Brief / campaign details from the founder:\n{userPrompt}\n\nGenerate the email subject and body in {langName}.";
+                }
 
                 var payload = new
                 {
@@ -725,16 +802,44 @@ public sealed class AdminSettingsController : ControllerBase
                     }
 
                     using var parsed = JsonDocument.Parse(cleaned);
-                    var subj = parsed.RootElement.TryGetProperty("subject", out var sp) ? sp.GetString() : null;
-                    var body = parsed.RootElement.TryGetProperty("body", out var bp) ? bp.GetString() : null;
-                    if (!string.IsNullOrWhiteSpace(subj) && !string.IsNullOrWhiteSpace(body))
+                    if (isAllLocales)
                     {
-                        return Ok(new
+                        var translations = new Dictionary<string, object>();
+                        foreach (var loc in new[] { "pt-BR", "en-US", "es-419" })
                         {
-                            subject = subj.Trim(),
-                            body = body.Trim(),
-                            providerUsed = "Google Gemini 2.5 Flash"
-                        });
+                            if (parsed.RootElement.TryGetProperty(loc, out var locEl) &&
+                                locEl.TryGetProperty("subject", out var sp) &&
+                                locEl.TryGetProperty("body", out var bp))
+                            {
+                                var s = sp.GetString()?.Trim();
+                                var b = bp.GetString()?.Trim();
+                                if (!string.IsNullOrWhiteSpace(s) && !string.IsNullOrWhiteSpace(b))
+                                    translations[loc] = new { subject = s, body = b };
+                            }
+                        }
+
+                        if (translations.Count == 3)
+                        {
+                            return Ok(new
+                            {
+                                translations,
+                                providerUsed = "Google Gemini 2.5 Flash (3 idiomas)"
+                            });
+                        }
+                    }
+                    else
+                    {
+                        var subj = parsed.RootElement.TryGetProperty("subject", out var sp) ? sp.GetString() : null;
+                        var body = parsed.RootElement.TryGetProperty("body", out var bp) ? bp.GetString() : null;
+                        if (!string.IsNullOrWhiteSpace(subj) && !string.IsNullOrWhiteSpace(body))
+                        {
+                            return Ok(new
+                            {
+                                subject = subj.Trim(),
+                                body = body.Trim(),
+                                providerUsed = "Google Gemini 2.5 Flash"
+                            });
+                        }
                     }
                 }
             }
@@ -742,6 +847,23 @@ public sealed class AdminSettingsController : ControllerBase
             {
                 // Cai para template estruturado caso a API externa oscile
             }
+        }
+
+        if (isAllLocales)
+        {
+            var pt = BuildFallbackAiEmail(goal, "pt-BR", userPrompt);
+            var en = BuildFallbackAiEmail(goal, "en-US", userPrompt);
+            var es = BuildFallbackAiEmail(goal, "es-419", userPrompt);
+            return Ok(new
+            {
+                translations = new Dictionary<string, object>
+                {
+                    ["pt-BR"] = new { subject = pt.Subject, body = pt.Body },
+                    ["en-US"] = new { subject = en.Subject, body = en.Body },
+                    ["es-419"] = new { subject = es.Subject, body = es.Body }
+                },
+                providerUsed = "Template Inteligente Local (3 idiomas)"
+            });
         }
 
         var (fallbackSubject, fallbackBody) = BuildFallbackAiEmail(goal, locale, userPrompt);
@@ -798,22 +920,42 @@ public sealed class AdminSettingsController : ControllerBase
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
 
         var cfg = _settingsService.GetCurrent().Email;
-        var subject = string.IsNullOrWhiteSpace(request.Subject) ? cfg.PromoSubject : request.Subject.Trim();
-        var bodyTemplate = string.IsNullOrWhiteSpace(request.Body) ? cfg.PromoBody : request.Body;
         var promoFrom = string.IsNullOrWhiteSpace(cfg.PromoFromEmail) ? cfg.ContactEmail : cfg.PromoFromEmail;
+
+        (string Subject, string Body, string Locale) ResolvePromoForLocale(string? rawLocale)
+        {
+            var norm = PortalEmailConfig.NormalizeLocale(rawLocale);
+            var (cfgSubj, cfgBody, _) = cfg.GetPromoTemplate(norm);
+            return norm switch
+            {
+                "pt-BR" => (
+                    !string.IsNullOrWhiteSpace(request.SubjectPtBr) ? request.SubjectPtBr.Trim() : (!string.IsNullOrWhiteSpace(request.Subject) ? request.Subject.Trim() : cfgSubj),
+                    !string.IsNullOrWhiteSpace(request.BodyPtBr) ? request.BodyPtBr : (!string.IsNullOrWhiteSpace(request.Body) ? request.Body : cfgBody),
+                    "pt-BR"),
+                "es-419" => (
+                    !string.IsNullOrWhiteSpace(request.SubjectEs419) ? request.SubjectEs419.Trim() : (!string.IsNullOrWhiteSpace(request.Subject) ? request.Subject.Trim() : cfgSubj),
+                    !string.IsNullOrWhiteSpace(request.BodyEs419) ? request.BodyEs419 : (!string.IsNullOrWhiteSpace(request.Body) ? request.Body : cfgBody),
+                    "es-419"),
+                _ => (
+                    !string.IsNullOrWhiteSpace(request.SubjectEnUs) ? request.SubjectEnUs.Trim() : (!string.IsNullOrWhiteSpace(request.Subject) ? request.Subject.Trim() : cfgSubj),
+                    !string.IsNullOrWhiteSpace(request.BodyEnUs) ? request.BodyEnUs : (!string.IsNullOrWhiteSpace(request.Body) ? request.Body : cfgBody),
+                    "en-US")
+            };
+        }
 
         if (!string.IsNullOrWhiteSpace(request.TestEmail))
         {
-            var body = bodyTemplate
-                .Replace("{{username}}", "Visitante Teste")
+            var (testSubj, testBodyTpl, testLocale) = ResolvePromoForLocale(request.Locale);
+            var body = testBodyTpl
+                .Replace("{{username}}", "Alex")
                 .Replace("{{contactEmail}}", cfg.ContactEmail);
-            var res = await _emailService.SendEmailAsync(request.TestEmail.Trim(), subject, body, ct, fromEmailOverride: promoFrom);
+            var res = await _emailService.SendEmailAsync(request.TestEmail.Trim(), testSubj, body, ct, fromEmailOverride: promoFrom, locale: testLocale);
             return Ok(new
             {
                 sentCount = res.Succeeded ? 1 : 0,
                 failedCount = res.Succeeded ? 0 : 1,
                 smtpConfigured = res.SmtpConfigured,
-                message = res.Message
+                message = $"{res.Message} (Idioma do teste: {testLocale})"
             });
         }
 
@@ -821,15 +963,22 @@ public sealed class AdminSettingsController : ControllerBase
             .Where(u => u.IsActive && !string.IsNullOrWhiteSpace(u.Email))
             .ToList();
 
-        int sent = 0, failed = 0;
+        int sent = 0, failed = 0, sentPt = 0, sentEn = 0, sentEs = 0;
         string? lastMsg = null;
         foreach (var u in users)
         {
-            var body = bodyTemplate
+            var (uSubj, uBodyTpl, uLocale) = ResolvePromoForLocale(u.PreferredLocale);
+            var body = uBodyTpl
                 .Replace("{{username}}", u.Username)
                 .Replace("{{contactEmail}}", cfg.ContactEmail);
-            var res = await _emailService.SendEmailAsync(u.Email, subject, body, ct, fromEmailOverride: promoFrom);
-            if (res.Succeeded) sent++;
+            var res = await _emailService.SendEmailAsync(u.Email, uSubj, body, ct, fromEmailOverride: promoFrom, locale: uLocale);
+            if (res.Succeeded)
+            {
+                sent++;
+                if (uLocale == "pt-BR") sentPt++;
+                else if (uLocale == "es-419") sentEs++;
+                else sentEn++;
+            }
             else
             {
                 failed++;
@@ -843,8 +992,9 @@ public sealed class AdminSettingsController : ControllerBase
             totalTargets = users.Count,
             sentCount = sent,
             failedCount = failed,
+            byLocale = new { ptBr = sentPt, enUs = sentEn, es419 = sentEs },
             smtpConfigured = _emailService.IsSmtpConfigured(),
-            message = lastMsg ?? $"Campanha enviada para {sent} usuário(s)."
+            message = lastMsg ?? $"Campanha multilíngue enviada para {sent} usuário(s) (PT-BR: {sentPt} · EN-US: {sentEn} · ES-419: {sentEs})."
         });
     }
 
@@ -911,7 +1061,7 @@ public sealed class AdminSettingsController : ControllerBase
         EmailSendResult? emailResult = null;
         if (request.SendWelcomeEmail)
         {
-            emailResult = await _emailService.SendWelcomeEmailAsync(email, username, ct);
+            emailResult = await _emailService.SendWelcomeEmailAsync(email, username, normalizedLocale, ct);
         }
 
         return Ok(new

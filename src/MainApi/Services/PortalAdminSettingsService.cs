@@ -14,12 +14,43 @@ public sealed class PortalEmailConfig
     public string ForwardingDestinationEmail { get; set; } = "rodrigomyimgtools@outlook.com";
     public string SenderName { get; set; } = "MyImgTools";
     public bool AutoSendWelcomeEmail { get; set; } = true;
+
+    // Legado / fallback padrão (EN-US)
     public string WelcomeSubject { get; set; } = "Welcome to MyImgTools! Your creative studio is ready";
     public string WelcomeBody { get; set; } =
-        "Hi {{username}},\n\nWelcome to MyImgTools! Thank you for joining us. Your account is active with your starter credits to create e-commerce product packs, layered flyers, thumbnails, and AI studio assets.\n\nStart creating now: https://myimgtools.net\n\nIf you ever need anything, just reply to {{contactEmail}}.\nMyImgTools Team";
+        "Hi {{username}},\n\nWelcome to MyImgTools! Thank you for joining us. Your account is active with your starter credits to create e-commerce product packs, layered flyers, thumbnails, and AI studio assets.\n\nStart creating now: https://myimgtools.net/eng\n\nIf you ever need anything, just reply to {{contactEmail}}.\nMyImgTools Team";
+
+    // Templates de Boas-Vindas por idioma
+    public string WelcomeSubjectPtBr { get; set; } = "Bem-vindo(a) ao MyImgTools! Seu estúdio criativo está pronto";
+    public string WelcomeBodyPtBr { get; set; } =
+        "Olá {{username}},\n\nObrigado por criar sua conta no MyImgTools! Sua conta já está ativa com seus créditos iniciais para criar pacotes de E-commerce, Thumbnails, Flyers em camadas, Social Mídia e conversões de formato.\n\nComece a criar agora: https://myimgtools.net/ptbr\n\nSe precisar de qualquer ajuda, basta responder este e-mail ou escrever para {{contactEmail}}.\nEquipe MyImgTools";
+
+    public string WelcomeSubjectEnUs { get; set; } = "Welcome to MyImgTools! Your creative studio is ready";
+    public string WelcomeBodyEnUs { get; set; } =
+        "Hi {{username}},\n\nWelcome to MyImgTools! Thank you for joining us. Your account is active with your starter credits to create e-commerce product packs, YouTube thumbnails, layered flyers, social media videos, and format conversions.\n\nStart creating now: https://myimgtools.net/eng\n\nIf you ever need anything, just reply to {{contactEmail}}.\nMyImgTools Team";
+
+    public string WelcomeSubjectEs419 { get; set; } = "¡Bienvenido(a) a MyImgTools! Tu estudio creativo está listo";
+    public string WelcomeBodyEs419 { get; set; } =
+        "Hola {{username}},\n\n¡Gracias por unirte a MyImgTools! Tu cuenta ya está activa con tus créditos iniciales para crear packs de E-commerce, miniaturas, flyers en capas, contenido para redes sociales y conversiones de formato.\n\nEmpieza a crear ahora: https://myimgtools.net/esp\n\nSi necesitas ayuda, responde a este correo o escríbenos a {{contactEmail}}.\nEquipo MyImgTools";
+
+    // Legado / fallback padrão (PT-BR)
     public string PromoSubject { get; set; } = "Novidades e Promoções Especiais no MyImgTools";
     public string PromoBody { get; set; } =
-        "Olá {{username}},\n\nTemos novidades incríveis e recursos recém-lançados no MyImgTools! Confira os novos editores em camadas, pacotes de e-commerce com 3 variações e pacotes promocionais de créditos.\n\nAcesse: https://myimgtools.net\n\nEquipe MyImgTools";
+        "Olá {{username}},\n\nTemos novidades incríveis e recursos recém-lançados no MyImgTools! Confira os novos editores em camadas, pacotes de e-commerce com 3 variações e pacotes promocionais de créditos.\n\nAcesse: https://myimgtools.net/ptbr\n\nEquipe MyImgTools";
+
+    // Templates de Promoções por idioma
+    public string PromoSubjectPtBr { get; set; } = "Novidades e Promoções Especiais no MyImgTools";
+    public string PromoBodyPtBr { get; set; } =
+        "Olá {{username}},\n\nTemos novidades incríveis e recursos recém-lançados no MyImgTools! Confira os novos editores em camadas, pacotes de e-commerce com 3 variações e pacotes promocionais de créditos.\n\nAcesse: https://myimgtools.net/ptbr\n\nDúvidas? Fale conosco em {{contactEmail}}.\nEquipe MyImgTools";
+
+    public string PromoSubjectEnUs { get; set; } = "New Features & Special Offer on MyImgTools";
+    public string PromoBodyEnUs { get; set; } =
+        "Hi {{username}},\n\nWe have exciting updates and special offers waiting for you on MyImgTools! Explore our layered editors, 3-variation e-commerce packs, and promotional credit bundles.\n\nCheck it out: https://myimgtools.net/eng\n\nQuestions? Reach us at {{contactEmail}}.\nMyImgTools Team";
+
+    public string PromoSubjectEs419 { get; set; } = "Novedades y Oferta Especial en MyImgTools";
+    public string PromoBodyEs419 { get; set; } =
+        "Hola {{username}},\n\n¡Tenemos novedades increíbles y ofertas especiales esperándote en MyImgTools! Descubre nuestros editores en capas, packs de e-commerce con 3 variaciones y paquetes promocionales de créditos.\n\nExplora ahora: https://myimgtools.net/esp\n\n¿Dudas? Escríbenos a {{contactEmail}}.\nEquipo MyImgTools";
+
     public string SmtpHost { get; set; } = "smtp-mail.outlook.com";
     public int SmtpPort { get; set; } = 587;
     public string SmtpUser { get; set; } = "rodrigomyimgtools@outlook.com";
@@ -27,6 +58,55 @@ public sealed class PortalEmailConfig
     public bool SmtpUseSsl { get; set; } = true;
     public string CloudflareAccountId { get; set; } = string.Empty;
     public string CloudflareEmailApiToken { get; set; } = string.Empty;
+
+    public static string NormalizeLocale(string? locale)
+    {
+        if (string.IsNullOrWhiteSpace(locale)) return "en-US";
+        var l = locale.Trim().ToLowerInvariant();
+        if (l.StartsWith("pt")) return "pt-BR";
+        if (l.StartsWith("es")) return "es-419";
+        return "en-US";
+    }
+
+    public (string Subject, string Body, string Locale) GetWelcomeTemplate(string? locale)
+    {
+        var norm = NormalizeLocale(locale);
+        return norm switch
+        {
+            "pt-BR" => (
+                string.IsNullOrWhiteSpace(WelcomeSubjectPtBr) ? WelcomeSubject : WelcomeSubjectPtBr,
+                string.IsNullOrWhiteSpace(WelcomeBodyPtBr) ? WelcomeBody : WelcomeBodyPtBr,
+                "pt-BR"),
+            "es-419" => (
+                string.IsNullOrWhiteSpace(WelcomeSubjectEs419) ? WelcomeSubject : WelcomeSubjectEs419,
+                string.IsNullOrWhiteSpace(WelcomeBodyEs419) ? WelcomeBody : WelcomeBodyEs419,
+                "es-419"),
+            _ => (
+                string.IsNullOrWhiteSpace(WelcomeSubjectEnUs) ? WelcomeSubject : WelcomeSubjectEnUs,
+                string.IsNullOrWhiteSpace(WelcomeBodyEnUs) ? WelcomeBody : WelcomeBodyEnUs,
+                "en-US")
+        };
+    }
+
+    public (string Subject, string Body, string Locale) GetPromoTemplate(string? locale)
+    {
+        var norm = NormalizeLocale(locale);
+        return norm switch
+        {
+            "pt-BR" => (
+                string.IsNullOrWhiteSpace(PromoSubjectPtBr) ? PromoSubject : PromoSubjectPtBr,
+                string.IsNullOrWhiteSpace(PromoBodyPtBr) ? PromoBody : PromoBodyPtBr,
+                "pt-BR"),
+            "es-419" => (
+                string.IsNullOrWhiteSpace(PromoSubjectEs419) ? PromoSubject : PromoSubjectEs419,
+                string.IsNullOrWhiteSpace(PromoBodyEs419) ? PromoBody : PromoBodyEs419,
+                "es-419"),
+            _ => (
+                string.IsNullOrWhiteSpace(PromoSubjectEnUs) ? PromoSubject : PromoSubjectEnUs,
+                string.IsNullOrWhiteSpace(PromoBodyEnUs) ? PromoBody : PromoBodyEnUs,
+                "en-US")
+        };
+    }
 }
 
 public sealed class PortalAdminConfig

@@ -12,8 +12,8 @@ public sealed record EmailSendResult(bool Succeeded, bool SmtpConfigured, string
 public interface IPortalEmailService
 {
     bool IsSmtpConfigured();
-    Task<EmailSendResult> SendWelcomeEmailAsync(string toEmail, string username, CancellationToken ct = default);
-    Task<EmailSendResult> SendEmailAsync(string toEmail, string subject, string body, CancellationToken ct = default, string? fromEmailOverride = null);
+    Task<EmailSendResult> SendWelcomeEmailAsync(string toEmail, string username, string? locale = null, CancellationToken ct = default);
+    Task<EmailSendResult> SendEmailAsync(string toEmail, string subject, string body, CancellationToken ct = default, string? fromEmailOverride = null, string? locale = null);
 }
 
 public sealed class PortalEmailService : IPortalEmailService
@@ -72,7 +72,7 @@ public sealed class PortalEmailService : IPortalEmailService
         return !string.IsNullOrWhiteSpace(c.Host) && !string.IsNullOrWhiteSpace(c.Pass);
     }
 
-    public async Task<EmailSendResult> SendWelcomeEmailAsync(string toEmail, string username, CancellationToken ct = default)
+    public async Task<EmailSendResult> SendWelcomeEmailAsync(string toEmail, string username, string? locale = null, CancellationToken ct = default)
     {
         var cfg = _settings.GetCurrent().Email;
         if (!cfg.AutoSendWelcomeEmail)
@@ -80,11 +80,15 @@ public sealed class PortalEmailService : IPortalEmailService
 
         var replyTo = string.IsNullOrWhiteSpace(cfg.ContactEmail) ? "hello@myimgtools.net" : cfg.ContactEmail.Trim();
         var welcomeFrom = string.IsNullOrWhiteSpace(cfg.WelcomeFromEmail) ? replyTo : cfg.WelcomeFromEmail.Trim();
-        var body = (cfg.WelcomeBody ?? string.Empty)
+        var (tplSubject, tplBody, normLocale) = cfg.GetWelcomeTemplate(locale);
+        var subject = (tplSubject ?? string.Empty)
+            .Replace("{{username}}", username)
+            .Replace("{{contactEmail}}", replyTo);
+        var body = (tplBody ?? string.Empty)
             .Replace("{{username}}", username)
             .Replace("{{contactEmail}}", replyTo);
 
-        return await SendEmailAsync(toEmail, cfg.WelcomeSubject, body, ct, fromEmailOverride: welcomeFrom);
+        return await SendEmailAsync(toEmail, subject, body, ct, fromEmailOverride: welcomeFrom, locale: normLocale);
     }
 
     public async Task<EmailSendResult> SendEmailAsync(
@@ -92,10 +96,11 @@ public sealed class PortalEmailService : IPortalEmailService
         string subject,
         string body,
         CancellationToken ct = default,
-        string? fromEmailOverride = null)
+        string? fromEmailOverride = null,
+        string? locale = null)
     {
         var c = ResolveConfig();
-        var htmlBody = BuildBrandedHtml(subject, body, c.ReplyTo);
+        var htmlBody = BuildBrandedHtml(subject, body, c.ReplyTo, locale);
 
         if (c.Provider == "cloudflare")
         {
@@ -204,8 +209,16 @@ public sealed class PortalEmailService : IPortalEmailService
         }
     }
 
-    private static string BuildBrandedHtml(string subject, string plainBody, string replyTo)
+    private static string BuildBrandedHtml(string subject, string plainBody, string replyTo, string? locale = null)
     {
+        var norm = PortalEmailConfig.NormalizeLocale(locale);
+        var (ctaLabel, ctaUrl, supportPrefix, htmlLang) = norm switch
+        {
+            "pt-BR" => ("Acessar MyImgTools →", "https://myimgtools.net/ptbr", "Dúvidas ou suporte:", "pt-BR"),
+            "es-419" => ("Abrir MyImgTools →", "https://myimgtools.net/esp", "¿Dudas o soporte?", "es"),
+            _ => ("Open MyImgTools →", "https://myimgtools.net/eng", "Questions or support:", "en")
+        };
+
         var safeSubject = WebUtility.HtmlEncode(subject ?? "MyImgTools");
         var safeReplyTo = WebUtility.HtmlEncode(replyTo ?? "hello@myimgtools.net");
         var paragraphs = (plainBody ?? string.Empty)
@@ -215,7 +228,7 @@ public sealed class PortalEmailService : IPortalEmailService
 
         return $"""
             <!DOCTYPE html>
-            <html>
+            <html lang="{htmlLang}">
             <body style="margin:0;padding:24px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
               <div style="max-width:580px;margin:0 auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;">
                 <div style="background:linear-gradient(135deg,#4f46e5 0%,#06b6d4 100%);padding:22px 26px;color:#ffffff;">
@@ -225,13 +238,13 @@ public sealed class PortalEmailService : IPortalEmailService
                 <div style="padding:26px;">
                   {string.Join("\n", paragraphs)}
                   <div style="margin-top:22px;">
-                    <a href="https://myimgtools.net" style="display:inline-block;background:#4f46e5;color:#ffffff;text-decoration:none;font-weight:700;padding:11px 22px;border-radius:10px;font-size:14px;">
-                      Acessar MyImgTools →
+                    <a href="{ctaUrl}" style="display:inline-block;background:#4f46e5;color:#ffffff;text-decoration:none;font-weight:700;padding:11px 22px;border-radius:10px;font-size:14px;">
+                      {ctaLabel}
                     </a>
                   </div>
                 </div>
                 <div style="background:#f8fafc;padding:14px 26px;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;">
-                  Dúvidas ou suporte: <a href="mailto:{safeReplyTo}" style="color:#4f46e5;">{safeReplyTo}</a> · https://myimgtools.net
+                  {supportPrefix} <a href="mailto:{safeReplyTo}" style="color:#4f46e5;">{safeReplyTo}</a> · https://myimgtools.net
                 </div>
               </div>
             </body>

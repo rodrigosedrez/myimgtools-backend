@@ -40,7 +40,7 @@ public class UsersController : ControllerBase
         _promoService = promoService;
     }
 
-    public sealed record RegisterUserRequest(string Username, string Email, string Password, string? PromoCode = null, string? LocalIp = null);
+    public sealed record RegisterUserRequest(string Username, string Email, string Password, string? PromoCode = null, string? LocalIp = null, string? PreferredLocale = null);
     public sealed record RedeemPromoCodeRequest(string Code, string? LocalIp = null);
     public sealed record AdminCreateUserRequest(string Username, string Email, string Password, bool IsAdmin = false, UserPlanTier PlanTier = UserPlanTier.Free, int? InitialCredits = null);
     public sealed record UpdateUserStatusRequest(bool IsActive);
@@ -99,7 +99,10 @@ public class UsersController : ControllerBase
         [FromBody] RegisterUserRequest request,
         CancellationToken cancellationToken)
     {
-        return await CreateUserInternalAsync(request.Username, request.Email, request.Password, isAdmin: false, UserPlanTier.Free, initialCredits: null, cancellationToken);
+        var locale = !string.IsNullOrWhiteSpace(request.PreferredLocale)
+            ? request.PreferredLocale
+            : Request.Headers.AcceptLanguage.FirstOrDefault();
+        return await CreateUserInternalAsync(request.Username, request.Email, request.Password, isAdmin: false, UserPlanTier.Free, initialCredits: null, cancellationToken, locale);
     }
 
     // Criação de usuários pelo Administrador único (JWT Admin ou Header X-Admin-Key)
@@ -649,7 +652,8 @@ public class UsersController : ControllerBase
         bool isAdmin,
         UserPlanTier planTier,
         int? initialCredits,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? preferredLocale = null)
     {
         if (string.IsNullOrWhiteSpace(username) || username.Trim().Length < 3)
             return BadRequest(new { message = "Username deve ter pelo menos 3 caracteres." });
@@ -680,6 +684,9 @@ public class UsersController : ControllerBase
             planTier: planTier,
             initialCredits: initialCredits);
 
+        var normLocale = PortalEmailConfig.NormalizeLocale(preferredLocale);
+        entity.UpdatePreferences(entity.PreferredTheme, normLocale);
+
         await _userRepository.AddAsync(entity, cancellationToken);
 
         if (entity.CreditBalance > 0)
@@ -695,7 +702,10 @@ public class UsersController : ControllerBase
 
         if (_emailService is not null && !string.IsNullOrWhiteSpace(entity.Email))
         {
-            _ = Task.Run(() => _emailService.SendWelcomeEmailAsync(entity.Email, entity.Username));
+            var targetEmail = entity.Email;
+            var targetUser = entity.Username;
+            var targetLocale = entity.PreferredLocale;
+            _ = Task.Run(() => _emailService.SendWelcomeEmailAsync(targetEmail, targetUser, targetLocale));
         }
 
         return CreatedAtAction(nameof(Me), new { id = entity.Id }, ToResponse(entity));
