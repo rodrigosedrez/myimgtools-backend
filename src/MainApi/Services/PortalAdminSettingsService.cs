@@ -7,20 +7,26 @@ namespace MainApi.Services;
 
 public sealed class PortalEmailConfig
 {
-    public string ContactEmail { get; set; } = "contact@myimgtools.net";
+    public string DeliveryProvider { get; set; } = "smtp"; // "smtp" | "cloudflare"
+    public string ContactEmail { get; set; } = "hello@myimgtools.net";
+    public string WelcomeFromEmail { get; set; } = "welcome@myimgtools.net";
+    public string PromoFromEmail { get; set; } = "promo@myimgtools.net";
+    public string ForwardingDestinationEmail { get; set; } = "rodrigomyimgtools@outlook.com";
     public string SenderName { get; set; } = "MyImgTools";
     public bool AutoSendWelcomeEmail { get; set; } = true;
-    public string WelcomeSubject { get; set; } = "Bem-vindo ao MyImgTools! Obrigado pelo seu cadastro";
+    public string WelcomeSubject { get; set; } = "Welcome to MyImgTools! Your creative studio is ready";
     public string WelcomeBody { get; set; } =
-        "Olá {{username}},\n\nMuito obrigado por se cadastrar no MyImgTools! Sua conta já está ativa com seus créditos iniciais para criar flyers, thumbnails, fotos de e-commerce e conteúdos com IA.\n\nAcesse agora: https://myimgtools.net\n\nQualquer dúvida, responda para {{contactEmail}}.\nEquipe MyImgTools";
+        "Hi {{username}},\n\nWelcome to MyImgTools! Thank you for joining us. Your account is active with your starter credits to create e-commerce product packs, layered flyers, thumbnails, and AI studio assets.\n\nStart creating now: https://myimgtools.net\n\nIf you ever need anything, just reply to {{contactEmail}}.\nMyImgTools Team";
     public string PromoSubject { get; set; } = "Novidades e Promoções Especiais no MyImgTools";
     public string PromoBody { get; set; } =
-        "Olá {{username}},\n\nTemos novidades incríveis e recursos recém-lançados no MyImgTools! Confira os novos editores em camadas, molduras com recorte automático e pacotes promocionais de créditos.\n\nAcesse: https://myimgtools.net\n\nEquipe MyImgTools";
-    public string SmtpHost { get; set; } = string.Empty;
+        "Olá {{username}},\n\nTemos novidades incríveis e recursos recém-lançados no MyImgTools! Confira os novos editores em camadas, pacotes de e-commerce com 3 variações e pacotes promocionais de créditos.\n\nAcesse: https://myimgtools.net\n\nEquipe MyImgTools";
+    public string SmtpHost { get; set; } = "smtp-mail.outlook.com";
     public int SmtpPort { get; set; } = 587;
-    public string SmtpUser { get; set; } = string.Empty;
+    public string SmtpUser { get; set; } = "rodrigomyimgtools@outlook.com";
     public string SmtpPassword { get; set; } = string.Empty;
     public bool SmtpUseSsl { get; set; } = true;
+    public string CloudflareAccountId { get; set; } = string.Empty;
+    public string CloudflareEmailApiToken { get; set; } = string.Empty;
 }
 
 public sealed class PortalAdminConfig

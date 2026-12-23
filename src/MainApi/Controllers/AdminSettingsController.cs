@@ -102,7 +102,19 @@ public sealed class AdminSettingsController : ControllerBase
         int SmtpPort,
         string? SmtpUser,
         string? SmtpPassword,
-        bool SmtpUseSsl);
+        bool SmtpUseSsl,
+        string? DeliveryProvider = null,
+        string? WelcomeFromEmail = null,
+        string? PromoFromEmail = null,
+        string? ForwardingDestinationEmail = null,
+        string? CloudflareAccountId = null,
+        string? CloudflareEmailApiToken = null);
+
+    public sealed record GenerateAiEmailRequest(
+        string? Goal,
+        string? Locale,
+        string? Tone,
+        string? Prompt);
 
     public sealed record SendCampaignRequest(string? TestEmail, string? Subject, string? Body);
 
@@ -352,7 +364,11 @@ public sealed class AdminSettingsController : ControllerBase
             },
             email = new
             {
+                cfg.Email.DeliveryProvider,
                 cfg.Email.ContactEmail,
+                cfg.Email.WelcomeFromEmail,
+                cfg.Email.PromoFromEmail,
+                cfg.Email.ForwardingDestinationEmail,
                 cfg.Email.SenderName,
                 cfg.Email.AutoSendWelcomeEmail,
                 cfg.Email.WelcomeSubject,
@@ -364,6 +380,8 @@ public sealed class AdminSettingsController : ControllerBase
                 cfg.Email.SmtpUser,
                 hasSmtpPassword = !string.IsNullOrWhiteSpace(cfg.Email.SmtpPassword),
                 cfg.Email.SmtpUseSsl,
+                cfg.Email.CloudflareAccountId,
+                hasCloudflareEmailToken = !string.IsNullOrWhiteSpace(cfg.Email.CloudflareEmailApiToken),
                 smtpConfigured = _emailService.IsSmtpConfigured()
             }
         });
@@ -587,7 +605,18 @@ public sealed class AdminSettingsController : ControllerBase
 
         await _settingsService.UpdateAsync(cfg =>
         {
-            cfg.Email.ContactEmail = (request.ContactEmail ?? "contact@myimgtools.net").Trim();
+            if (!string.IsNullOrWhiteSpace(request.DeliveryProvider))
+            {
+                var prov = request.DeliveryProvider.Trim().ToLowerInvariant();
+                cfg.Email.DeliveryProvider = prov == "cloudflare" ? "cloudflare" : "smtp";
+            }
+            cfg.Email.ContactEmail = string.IsNullOrWhiteSpace(request.ContactEmail) ? "hello@myimgtools.net" : request.ContactEmail.Trim();
+            if (!string.IsNullOrWhiteSpace(request.WelcomeFromEmail))
+                cfg.Email.WelcomeFromEmail = request.WelcomeFromEmail.Trim();
+            if (!string.IsNullOrWhiteSpace(request.PromoFromEmail))
+                cfg.Email.PromoFromEmail = request.PromoFromEmail.Trim();
+            if (!string.IsNullOrWhiteSpace(request.ForwardingDestinationEmail))
+                cfg.Email.ForwardingDestinationEmail = request.ForwardingDestinationEmail.Trim();
             cfg.Email.SenderName = string.IsNullOrWhiteSpace(request.SenderName) ? "MyImgTools" : request.SenderName.Trim();
             cfg.Email.AutoSendWelcomeEmail = request.AutoSendWelcomeEmail;
             cfg.Email.WelcomeSubject = request.WelcomeSubject ?? cfg.Email.WelcomeSubject;
@@ -600,9 +629,166 @@ public sealed class AdminSettingsController : ControllerBase
             if (!string.IsNullOrWhiteSpace(request.SmtpPassword))
                 cfg.Email.SmtpPassword = request.SmtpPassword;
             cfg.Email.SmtpUseSsl = request.SmtpUseSsl;
+            if (request.CloudflareAccountId is not null)
+                cfg.Email.CloudflareAccountId = request.CloudflareAccountId.Trim();
+            if (!string.IsNullOrWhiteSpace(request.CloudflareEmailApiToken))
+                cfg.Email.CloudflareEmailApiToken = request.CloudflareEmailApiToken.Trim();
         }, ct);
 
         return Ok(new { saved = true, smtpConfigured = _emailService.IsSmtpConfigured() });
+    }
+
+    [HttpPost("email/generate-ai")]
+    public async Task<IActionResult> GenerateAiEmail([FromBody] GenerateAiEmailRequest request, CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var goal = string.IsNullOrWhiteSpace(request.Goal) ? "promo" : request.Goal.Trim().ToLowerInvariant();
+        var locale = request.Locale is "pt-BR" or "en-US" or "es-419" ? request.Locale : "en-US";
+        var tone = string.IsNullOrWhiteSpace(request.Tone) ? "friendly-professional" : request.Tone.Trim();
+        var userPrompt = (request.Prompt ?? string.Empty).Trim();
+
+        var langName = locale switch
+        {
+            "pt-BR" => "Portuguese (Brazil)",
+            "es-419" => "Spanish (Latin America)",
+            _ => "English (US)"
+        };
+        var goalDesc = goal switch
+        {
+            "welcome" => "Welcome email sent immediately after a new user signs up to MyImgTools",
+            "update" => "Product update / new features announcement email for MyImgTools users",
+            "reactivation" => "Win-back / reactivation email inviting inactive users back to MyImgTools",
+            _ => "Promotional campaign / special offer email for MyImgTools users"
+        };
+
+        var geminiKey = Environment.GetEnvironmentVariable("GEMINI_API_KEY")
+            ?? _configuration["GEMINI_API_KEY"]
+            ?? string.Empty;
+
+        if (!string.IsNullOrWhiteSpace(geminiKey))
+        {
+            try
+            {
+                var client = _httpClientFactory.CreateClient();
+                client.Timeout = TimeSpan.FromSeconds(30);
+
+                var systemInstruction =
+                    $"You are a senior SaaS lifecycle & email copywriter for MyImgTools (https://myimgtools.net), " +
+                    $"an all-in-one AI visual studio for E-commerce product packs, YouTube/Reels Thumbnails, Flyers, Social Media videos/audio, and Image Format conversion. " +
+                    $"Write in {langName}. Tone: {tone}. Goal: {goalDesc}. " +
+                    $"Use the exact placeholders {{{{username}}}} for the recipient name and {{{{contactEmail}}}} for the reply/contact email. " +
+                    $"Keep the email concise, scannable, persuasive, and free of spammy all-caps. " +
+                    $"Return ONLY a valid JSON object with two string keys: \"subject\" and \"body\" (plain text with line breaks, no markdown code fences).";
+
+                var fullPrompt = string.IsNullOrWhiteSpace(userPrompt)
+                    ? $"Create a high-converting {goalDesc} in {langName}."
+                    : $"Brief / campaign details from the founder:\n{userPrompt}\n\nGenerate the email subject and body in {langName}.";
+
+                var payload = new
+                {
+                    system_instruction = new { parts = new[] { new { text = systemInstruction } } },
+                    contents = new[] { new { role = "user", parts = new[] { new { text = fullPrompt } } } },
+                    generationConfig = new
+                    {
+                        temperature = 0.75,
+                        responseMimeType = "application/json"
+                    }
+                };
+
+                var url = $"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={Uri.EscapeDataString(geminiKey)}";
+                using var httpReq = new HttpRequestMessage(HttpMethod.Post, url)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+                };
+
+                using var resp = await client.SendAsync(httpReq, ct);
+                var raw = await resp.Content.ReadAsStringAsync(ct);
+                if (resp.IsSuccessStatusCode)
+                {
+                    using var doc = JsonDocument.Parse(raw);
+                    var text = doc.RootElement
+                        .GetProperty("candidates")[0]
+                        .GetProperty("content")
+                        .GetProperty("parts")[0]
+                        .GetProperty("text")
+                        .GetString() ?? string.Empty;
+
+                    var cleaned = text.Trim();
+                    if (cleaned.StartsWith("```"))
+                    {
+                        var firstNl = cleaned.IndexOf('\n');
+                        if (firstNl > 0) cleaned = cleaned[(firstNl + 1)..];
+                        if (cleaned.EndsWith("```")) cleaned = cleaned[..^3];
+                        cleaned = cleaned.Trim();
+                    }
+
+                    using var parsed = JsonDocument.Parse(cleaned);
+                    var subj = parsed.RootElement.TryGetProperty("subject", out var sp) ? sp.GetString() : null;
+                    var body = parsed.RootElement.TryGetProperty("body", out var bp) ? bp.GetString() : null;
+                    if (!string.IsNullOrWhiteSpace(subj) && !string.IsNullOrWhiteSpace(body))
+                    {
+                        return Ok(new
+                        {
+                            subject = subj.Trim(),
+                            body = body.Trim(),
+                            providerUsed = "Google Gemini 2.5 Flash"
+                        });
+                    }
+                }
+            }
+            catch
+            {
+                // Cai para template estruturado caso a API externa oscile
+            }
+        }
+
+        var (fallbackSubject, fallbackBody) = BuildFallbackAiEmail(goal, locale, userPrompt);
+        return Ok(new
+        {
+            subject = fallbackSubject,
+            body = fallbackBody,
+            providerUsed = "Template Inteligente Local"
+        });
+    }
+
+    private static (string Subject, string Body) BuildFallbackAiEmail(string goal, string locale, string brief)
+    {
+        var extra = string.IsNullOrWhiteSpace(brief) ? string.Empty : $"\n\n{brief}";
+        if (locale == "pt-BR")
+        {
+            return goal == "welcome"
+                ? (
+                    "Bem-vindo(a) ao MyImgTools! 🎨",
+                    $"Olá {{{{username}}}},\n\nObrigado por criar sua conta no MyImgTools!\n\nVocê já pode criar imagens para E-commerce, Thumbnails, Flyers, Social Mídia e converter formatos em segundos: https://myimgtools.net{extra}\n\nSe precisar de ajuda, basta responder este e-mail ou escrever para {{{{contactEmail}}}}.\n\nBons projetos,\nEquipe MyImgTools"
+                )
+                : (
+                    "Novidades e Oferta Especial no MyImgTools ✨",
+                    $"Olá {{{{username}}}},\n\nTemos novidades incríveis esperando por você no MyImgTools!{extra}\n\nAcesse agora e aproveite os novos recursos: https://myimgtools.net\n\nDúvidas? Fale conosco em {{{{contactEmail}}}}.\n\nAbraços,\nEquipe MyImgTools"
+                );
+        }
+        if (locale == "es-419")
+        {
+            return goal == "welcome"
+                ? (
+                    "¡Bienvenido(a) a MyImgTools! 🎨",
+                    $"Hola {{{{username}}}},\n\n¡Gracias por unirte a MyImgTools!\n\nYa puedes crear packs de E-commerce, Miniaturas, Flyers y contenido para Redes Sociales en segundos: https://myimgtools.net{extra}\n\n¿Necesitas ayuda? Responde a este correo o escríbenos a {{{{contactEmail}}}}.\n\nSaludos,\nEquipo MyImgTools"
+                )
+                : (
+                    "Novedades y Oferta Especial en MyImgTools ✨",
+                    $"Hola {{{{username}}}},\n\n¡Tenemos novedades increíbles para ti en MyImgTools!{extra}\n\nEntra ahora y descúbrelas: https://myimgtools.net\n\nContacto: {{{{contactEmail}}}}.\n\nEquipo MyImgTools"
+                );
+        }
+        return goal == "welcome"
+            ? (
+                "Welcome to MyImgTools! 🎨",
+                $"Hi {{{{username}}}},\n\nThanks for joining MyImgTools! Your creative studio is ready.\n\nCreate E-commerce product packs, YouTube Thumbnails, Flyers, Social Media videos, and convert formats in seconds: https://myimgtools.net{extra}\n\nNeed anything? Just reply to this email or write to {{{{contactEmail}}}}.\n\nHappy creating,\nThe MyImgTools Team"
+            )
+            : (
+                "Special Offer & New Features on MyImgTools ✨",
+                $"Hi {{{{username}}}},\n\nWe have exciting news and a special offer waiting for you on MyImgTools!{extra}\n\nExplore what's new now: https://myimgtools.net\n\nQuestions? Reply anytime or contact {{{{contactEmail}}}}.\n\nBest,\nThe MyImgTools Team"
+            );
     }
 
     [HttpPost("email/send-campaign")]
@@ -614,13 +800,14 @@ public sealed class AdminSettingsController : ControllerBase
         var cfg = _settingsService.GetCurrent().Email;
         var subject = string.IsNullOrWhiteSpace(request.Subject) ? cfg.PromoSubject : request.Subject.Trim();
         var bodyTemplate = string.IsNullOrWhiteSpace(request.Body) ? cfg.PromoBody : request.Body;
+        var promoFrom = string.IsNullOrWhiteSpace(cfg.PromoFromEmail) ? cfg.ContactEmail : cfg.PromoFromEmail;
 
         if (!string.IsNullOrWhiteSpace(request.TestEmail))
         {
             var body = bodyTemplate
                 .Replace("{{username}}", "Visitante Teste")
                 .Replace("{{contactEmail}}", cfg.ContactEmail);
-            var res = await _emailService.SendEmailAsync(request.TestEmail.Trim(), subject, body, ct);
+            var res = await _emailService.SendEmailAsync(request.TestEmail.Trim(), subject, body, ct, fromEmailOverride: promoFrom);
             return Ok(new
             {
                 sentCount = res.Succeeded ? 1 : 0,
@@ -641,7 +828,7 @@ public sealed class AdminSettingsController : ControllerBase
             var body = bodyTemplate
                 .Replace("{{username}}", u.Username)
                 .Replace("{{contactEmail}}", cfg.ContactEmail);
-            var res = await _emailService.SendEmailAsync(u.Email, subject, body, ct);
+            var res = await _emailService.SendEmailAsync(u.Email, subject, body, ct, fromEmailOverride: promoFrom);
             if (res.Succeeded) sent++;
             else
             {
