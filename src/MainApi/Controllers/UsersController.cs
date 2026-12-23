@@ -44,6 +44,7 @@ public class UsersController : ControllerBase
     public sealed record UpdateUserPreferencesRequest(string? PreferredTheme, string? PreferredLocale);
     public sealed record ChangeMyPasswordRequest(string NewPassword, string? CurrentPassword = null);
     public sealed record GrantCreditsRequest(int Amount, CreditTransactionType Type = CreditTransactionType.Purchase, string Reason = "Recarga de créditos", string? ExternalReference = null);
+    public sealed record DeleteOwnAccountRequest(string ConfirmText, string? Password = null);
     public sealed record ConsumeCreditsRequest(int Amount, string Reason, string? ExternalReference = null);
     public sealed record CreditTransactionResponse(
         Guid Id,
@@ -479,6 +480,86 @@ public class UsersController : ControllerBase
         await _creditTransactionRepository.AddAsync(tx, cancellationToken);
 
         return Ok(ToCreditResponse(tx));
+    }
+
+    // Exclusão permanente da própria conta pelo usuário autenticado (LGPD / GDPR)
+    [HttpDelete("me")]
+    [Authorize]
+    [Consumes("application/json")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> DeleteMyAccount(
+        [FromBody] DeleteOwnAccountRequest request,
+        CancellationToken cancellationToken)
+    {
+        var confirm = (request?.ConfirmText ?? string.Empty).Trim().ToUpperInvariant();
+        if (confirm is not ("EXCLUIR" or "DELETE" or "ELIMINAR"))
+            return BadRequest(new { message = "Digite EXCLUIR (ou DELETE / ELIMINAR) para confirmar a exclusão definitiva da conta." });
+
+        var claimId = User.FindFirstValue(ClaimTypes.NameIdentifier);
+        var claimName = User.FindFirstValue(ClaimTypes.Name);
+        var claimEmail = User.FindFirstValue(ClaimTypes.Email);
+
+        UserAccount? user = null;
+        if (Guid.TryParse(claimId, out var userId))
+            user = await _userRepository.GetByIdAsync(userId, cancellationToken);
+        if (user is null && !string.IsNullOrWhiteSpace(claimName))
+            user = await _userRepository.GetByUsernameAsync(claimName, cancellationToken);
+        if (user is null && !string.IsNullOrWhiteSpace(claimEmail))
+            user = await _userRepository.GetByEmailAsync(claimEmail, cancellationToken);
+
+        if (user is null)
+            return NotFound(new { message = "Conta não encontrada." });
+
+        if (IsConfiguredEnvAdmin(user))
+            return Conflict(new { message = "Contas de Administrador definidas no servidor não podem ser autoexcluídas pelo painel." });
+
+        if (!string.IsNullOrWhiteSpace(request?.Password) &&
+            !PasswordHasher.Verify(request.Password, user.PasswordHash))
+        {
+            return BadRequest(new { message = "Senha atual incorreta." });
+        }
+
+        if (_db is null)
+            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Banco de dados indisponível para exclusão." });
+
+        await using var dbTx = await _db.Database.BeginTransactionAsync(cancellationToken);
+        try
+        {
+            var uid = user.Id;
+
+            await _db.UserLibraryItems.Where(x => x.UserAccountId == uid).ExecuteDeleteAsync(cancellationToken);
+            await _db.CreditTransactions.Where(x => x.UserAccountId == uid).ExecuteDeleteAsync(cancellationToken);
+            await _db.PlatformPresets.Where(x => x.OwnerId == uid && !x.IsSystemDefault).ExecuteDeleteAsync(cancellationToken);
+
+            var jobIds = await _db.ImageProcessingJobs
+                .Where(x => x.OwnerId == uid)
+                .Select(x => x.Id)
+                .ToListAsync(cancellationToken);
+            if (jobIds.Count > 0)
+            {
+                await _db.ProcessedImages.Where(x => jobIds.Contains(x.JobId)).ExecuteDeleteAsync(cancellationToken);
+                await _db.ImageProcessingJobs.Where(x => x.OwnerId == uid).ExecuteDeleteAsync(cancellationToken);
+            }
+
+            await _db.MediaAssets.Where(x => x.OwnerId == uid).ExecuteDeleteAsync(cancellationToken);
+            await _db.UserAccounts.Where(x => x.Id == uid).ExecuteDeleteAsync(cancellationToken);
+
+            await dbTx.CommitAsync(cancellationToken);
+        }
+        catch
+        {
+            await dbTx.RollbackAsync(cancellationToken);
+            throw;
+        }
+
+        return Ok(new
+        {
+            deleted = true,
+            message = "Sua conta e todos os dados associados foram excluídos permanentemente."
+        });
     }
 
     private async Task<ActionResult<UserAccountResponse>> CreateUserInternalAsync(
