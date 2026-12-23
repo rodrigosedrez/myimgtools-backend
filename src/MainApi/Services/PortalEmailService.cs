@@ -131,6 +131,13 @@ public sealed class PortalEmailService : IPortalEmailService
             {
                 var client = _httpClientFactory.CreateClient();
                 client.Timeout = TimeSpan.FromSeconds(20);
+                var unsubUrl = PortalEmailConfig.NormalizeLocale(locale) switch
+                {
+                    "pt-BR" => "https://myimgtools.net/ptbr/conta",
+                    "es-419" => "https://myimgtools.net/esp/cuenta",
+                    _ => "https://myimgtools.net/eng/account"
+                };
+
                 var resendPayload = JsonSerializer.Serialize(new
                 {
                     from = $"{c.FromName} <{fromAddr}>",
@@ -138,7 +145,13 @@ public sealed class PortalEmailService : IPortalEmailService
                     reply_to = c.ReplyTo,
                     subject,
                     text = body,
-                    html = htmlBody
+                    html = htmlBody,
+                    headers = new Dictionary<string, string>
+                    {
+                        ["List-Unsubscribe"] = $"<mailto:{c.ReplyTo}?subject=unsubscribe>, <{unsubUrl}>",
+                        ["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click",
+                        ["X-Entity-Ref-ID"] = Guid.NewGuid().ToString("N")
+                    }
                 });
 
                 using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.resend.com/emails")
@@ -319,11 +332,32 @@ public sealed class PortalEmailService : IPortalEmailService
     private static string BuildBrandedHtml(string subject, string plainBody, string replyTo, string? locale = null)
     {
         var norm = PortalEmailConfig.NormalizeLocale(locale);
-        var (ctaLabel, ctaUrl, supportPrefix, htmlLang) = norm switch
+        var (ctaLabel, ctaUrl, accountUrl, supportPrefix, reasonText, unsubLabel, htmlLang) = norm switch
         {
-            "pt-BR" => ("Acessar MyImgTools →", "https://myimgtools.net/ptbr", "Dúvidas ou suporte:", "pt-BR"),
-            "es-419" => ("Abrir MyImgTools →", "https://myimgtools.net/esp", "¿Dudas o soporte?", "es"),
-            _ => ("Open MyImgTools →", "https://myimgtools.net/eng", "Questions or support:", "en")
+            "pt-BR" => (
+                "Acessar MyImgTools",
+                "https://myimgtools.net/ptbr",
+                "https://myimgtools.net/ptbr/conta",
+                "Dúvidas ou suporte:",
+                "Você recebeu este e-mail porque possui uma conta ativa em MyImgTools.",
+                "Gerenciar preferências",
+                "pt-BR"),
+            "es-419" => (
+                "Abrir MyImgTools",
+                "https://myimgtools.net/esp",
+                "https://myimgtools.net/esp/cuenta",
+                "¿Dudas o soporte?",
+                "Recibiste este correo porque tienes una cuenta activa en MyImgTools.",
+                "Gestionar preferencias",
+                "es"),
+            _ => (
+                "Open MyImgTools",
+                "https://myimgtools.net/eng",
+                "https://myimgtools.net/eng/account",
+                "Questions or support:",
+                "You received this email because you have an active account on MyImgTools.",
+                "Manage preferences",
+                "en")
         };
 
         var safeSubject = WebUtility.HtmlEncode(subject ?? "MyImgTools");
@@ -336,24 +370,40 @@ public sealed class PortalEmailService : IPortalEmailService
         return $"""
             <!DOCTYPE html>
             <html lang="{htmlLang}">
-            <body style="margin:0;padding:24px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
-              <div style="max-width:580px;margin:0 auto;background:#ffffff;border-radius:14px;overflow:hidden;border:1px solid #e2e8f0;">
-                <div style="background:linear-gradient(135deg,#4f46e5 0%,#06b6d4 100%);padding:22px 26px;color:#ffffff;">
-                  <div style="font-size:18px;font-weight:800;letter-spacing:-0.02em;">MyImgTools Studio</div>
-                  <div style="font-size:13px;opacity:0.9;margin-top:4px;">{safeSubject}</div>
-                </div>
-                <div style="padding:26px;">
-                  {string.Join("\n", paragraphs)}
-                  <div style="margin-top:22px;">
-                    <a href="{ctaUrl}" style="display:inline-block;background:#4f46e5;color:#ffffff;text-decoration:none;font-weight:700;padding:11px 22px;border-radius:10px;font-size:14px;">
-                      {ctaLabel}
-                    </a>
-                  </div>
-                </div>
-                <div style="background:#f8fafc;padding:14px 26px;border-top:1px solid #e2e8f0;font-size:12px;color:#64748b;">
-                  {supportPrefix} <a href="mailto:{safeReplyTo}" style="color:#4f46e5;">{safeReplyTo}</a> · https://myimgtools.net
-                </div>
-              </div>
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width,initial-scale=1" />
+              <title>{safeSubject}</title>
+            </head>
+            <body style="margin:0;padding:24px;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#1e293b;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:580px;margin:0 auto;background:#ffffff;border-radius:12px;border:1px solid #e2e8f0;overflow:hidden;">
+                <tr>
+                  <td style="background:#4f46e5;padding:20px 26px;color:#ffffff;">
+                    <div style="font-size:18px;font-weight:700;letter-spacing:-0.01em;">MyImgTools</div>
+                    <div style="font-size:13px;opacity:0.92;margin-top:4px;">{safeSubject}</div>
+                  </td>
+                </tr>
+                <tr>
+                  <td style="padding:26px;font-size:15px;">
+                    {string.Join("\n", paragraphs)}
+                    <div style="margin-top:22px;">
+                      <a href="{ctaUrl}" style="display:inline-block;background:#4f46e5;color:#ffffff;text-decoration:none;font-weight:600;padding:11px 22px;border-radius:8px;font-size:14px;">
+                        {ctaLabel}
+                      </a>
+                    </div>
+                  </td>
+                </tr>
+                <tr>
+                  <td style="background:#f8fafc;padding:16px 26px;border-top:1px solid #e2e8f0;font-size:12px;line-height:1.5;color:#64748b;">
+                    <div>{reasonText}</div>
+                    <div style="margin-top:6px;">
+                      {supportPrefix} <a href="mailto:{safeReplyTo}" style="color:#4f46e5;text-decoration:none;">{safeReplyTo}</a>
+                      &nbsp;·&nbsp;
+                      <a href="{accountUrl}" style="color:#4f46e5;text-decoration:none;">{unsubLabel}</a>
+                    </div>
+                  </td>
+                </tr>
+              </table>
             </body>
             </html>
             """;
