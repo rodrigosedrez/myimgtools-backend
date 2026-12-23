@@ -7,6 +7,7 @@ using Domain.Entities;
 using Domain.Enums;
 using Domain.Repositories;
 using MainApi.Security;
+using MainApi.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
@@ -28,6 +29,7 @@ public class OAuthController : ControllerBase
     private readonly IHostEnvironment? _environment;
     private readonly IHttpClientFactory? _httpClientFactory;
     private readonly IUserLibraryItemRepository? _libraryRepository;
+    private readonly IPortalEmailService? _emailService;
 
     public OAuthController(
         IOAuthTokenService tokenService,
@@ -37,7 +39,8 @@ public class OAuthController : ControllerBase
         IConfiguration? configuration = null,
         IHostEnvironment? environment = null,
         IHttpClientFactory? httpClientFactory = null,
-        IUserLibraryItemRepository? libraryRepository = null)
+        IUserLibraryItemRepository? libraryRepository = null,
+        IPortalEmailService? emailService = null)
     {
         _tokenService = tokenService;
         _userRepository = userRepository;
@@ -47,6 +50,7 @@ public class OAuthController : ControllerBase
         _environment = environment;
         _httpClientFactory = httpClientFactory;
         _libraryRepository = libraryRepository;
+        _emailService = emailService;
     }
 
     public sealed record DirectLoginRequest(string Identifier, string Password);
@@ -738,6 +742,8 @@ public class OAuthController : ControllerBase
                 adminKeyHash: null,
                 planTier: UserPlanTier.Free);
 
+            var socialLocale = PortalEmailConfig.NormalizeLocale(Request.Headers.AcceptLanguage.FirstOrDefault());
+            user.UpdatePreferences(user.PreferredTheme, socialLocale);
             user.LinkSocialAccount(provider, normalizedEmail);
             await _userRepository.AddAsync(user, cancellationToken);
 
@@ -750,6 +756,14 @@ public class OAuthController : ControllerBase
                     user.CreditBalance,
                     $"Créditos iniciais ({provider.ToUpperInvariant()} Login)");
                 await _creditTransactionRepository.AddAsync(tx, cancellationToken);
+            }
+
+            if (_emailService is not null && !string.IsNullOrWhiteSpace(user.Email))
+            {
+                var targetEmail = user.Email;
+                var targetUser = user.Username;
+                var targetLocale = user.PreferredLocale;
+                _ = Task.Run(() => _emailService.SendWelcomeEmailAsync(targetEmail, targetUser, targetLocale));
             }
         }
         else
