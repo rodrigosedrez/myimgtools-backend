@@ -72,6 +72,15 @@ public sealed class AdminSettingsController : ControllerBase
     public sealed record OfferOverrideInput(string Region, string OfferCode, decimal DisplayAmount, int CreditsGranted);
     public sealed record UpdatePlansRequest(List<OfferOverrideInput> Offers);
     public sealed record UpdateProjectLimitsRequest(int MaxProjectsFree, int MaxProjectsPaid);
+    public sealed record FeatureAccessItemDto(
+        string FeatureKey,
+        string TabKey,
+        string TabName,
+        string TabIcon,
+        string Label,
+        string Description,
+        string CurrentPlan);
+    public sealed record UpdateFeatureAccessRequest(Dictionary<string, string> FeaturePlanAccess);
     public sealed record UpdateEmailRequest(
         string ContactEmail,
         string SenderName,
@@ -172,6 +181,69 @@ public sealed class AdminSettingsController : ControllerBase
         ])
     ];
 
+    private static readonly IReadOnlyList<(string Key, string TabKey, string TabName, string TabIcon, string Label, string Description, string DefaultPlan)> FeatureAccessCatalog =
+    [
+        // Troca de Formato
+        ("formats.single", "formatos", "Troca de Formato", "🔄", "Conversão individual de imagem", "Converter 1 imagem entre PNG, JPG, WebP, AVIF, ICO, GIF, TIFF, BMP e TGA.", "Free"),
+        ("formats.batch_zip", "formatos", "Troca de Formato", "🔄", "Pacote multi-formato (ZIP)", "Converter 1 imagem para vários formatos ao mesmo tempo em um único ZIP.", "Free"),
+        ("formats.multi_files_15", "formatos", "Troca de Formato", "🔄", "Múltiplos arquivos (até 15 em ZIP)", "Converter até 15 arquivos simultaneamente para o formato escolhido.", "Free"),
+        ("formats.multi_files_30", "formatos", "Troca de Formato", "🔄", "Múltiplos arquivos (16 a 30 em ZIP)", "Converter de 16 até 30 arquivos simultaneamente em um único ZIP.", "Paid"),
+
+        // E-commerce
+        ("ecommerce.single", "ecommerce", "E-commerce", "🛒", "Otimização individual de produto", "Ajustar 1 imagem no formato exato de marketplace com controle de fundo.", "Free"),
+        ("ecommerce.pack_zip", "ecommerce", "E-commerce", "🛒", "Pacote completo ZIP (com 3 variações Banner/Vertical)", "Gerar todos os tamanhos do marketplace com seleção das 3 variações.", "Free"),
+        ("ecommerce.custom_bg", "ecommerce", "E-commerce", "🛒", "Manipulação de fundo (Contextual, Sólido e Upload)", "Trocar e pré-visualizar o fundo do produto antes de gerar o pacote.", "Free"),
+
+        // Recorte
+        ("crop.precision", "recorte", "Recorte", "✂️", "Recorte preciso de 4 bordas com réguas", "Corte simultâneo com réguas interativas, proporção e redimensionamento.", "Free"),
+
+        // IA Studio
+        ("ia.remove_bg", "ia-studio", "IA Studio", "✨", "Remover fundo transparente com IA", "Recorte neural com transparência real para produtos, pessoas e logos.", "Free"),
+        ("ia.contextual_scene", "ia-studio", "IA Studio", "✨", "Criar cenário de estúdio com IA (Google)", "Recorte automático combinado com cenário comercial gerado por IA.", "Free"),
+
+        // Thumbnails
+        ("thumbnails.editor", "thumbnails", "Thumbnails", "🎬", "Editor de Thumbnails em camadas", "Criar capas para YouTube, Reels e Shorts com textos, formas e imagens.", "Free"),
+        ("thumbnails.ai_image", "thumbnails", "Thumbnails", "🎬", "Gerar fundo / camada com IA (Google)", "Gerar imagens ou elementos por texto com IA do Google dentro de Thumbnails.", "Free"),
+        ("thumbnails.video_frame", "thumbnails", "Thumbnails", "🎬", "Extrair capa de vídeo (frame HD)", "Capturar frame em alta resolução diretamente de um vídeo enviado.", "Free"),
+
+        // Flyers
+        ("flyers.create", "flyers", "Flyers", "🎨", "Criar e finalizar Flyer em camadas", "Montar e exportar flyers profissionais com fontes, formas e molduras.", "Free"),
+        ("flyers.ai_background", "flyers", "Flyers", "🎨", "Gerar fundo de Flyer com IA (Google)", "Criar fundos exclusivos por descrição usando Google Gemini.", "Free"),
+        ("flyers.ai_layer", "flyers", "Flyers", "🎨", "Gerar camada / elemento com IA (Google)", "Criar elementos e imagens em camadas usando Google Gemini.", "Free"),
+        ("flyers.remove_bg", "flyers", "Flyers", "🎨", "Remover fundo de camada com IA", "Recortar automaticamente o fundo de qualquer imagem dentro do Flyer.", "Free"),
+
+        // Social Mídia
+        ("social.editor", "social-midia", "Social Mídia", "📱", "Editor de posts & vídeo em camadas", "Criar posts, Reels e Stories com camadas, textos, elementos e linha do tempo.", "Free"),
+        ("social.ai_tts", "social-midia", "Social Mídia", "📱", "Narração de áudio com IA (Texto para Fala)", "Gerar narração neural com múltiplos narradores (ElevenLabs).", "Paid"),
+        ("social.ai_voice_swap", "social-midia", "Social Mídia", "📱", "Troca de narrador com IA", "Regravar o mesmo roteiro alternando o narrador na edição de áudio.", "Paid"),
+        ("social.ai_video", "social-midia", "Social Mídia", "📱", "Geração de vídeo curto com IA", "Gerar clipes curtos por texto com IA para compor Reels/TikTok.", "Paid"),
+        ("social.free_music", "social-midia", "Social Mídia", "📱", "Músicas livres, upload com recorte e gravação", "Usar trilhas gratuitas, recortar músicas > 1 min e gravar voz própria.", "Free"),
+
+        // Biblioteca & Projetos
+        ("library.save_projects", "biblioteca", "Biblioteca & Projetos", "📚", "Salvar e carregar projetos editáveis", "Salvar progresso de Flyers, Thumbnails e Social Mídia para continuar depois.", "Free"),
+        ("library.stream_player", "biblioteca", "Biblioteca & Projetos", "📚", "Pré-visualização e player interno na Biblioteca", "Reproduzir áudios e vídeos direto na Biblioteca antes de baixar.", "Free")
+    ];
+
+    public static Dictionary<string, string> BuildResolvedFeatureAccessMap(IReadOnlyDictionary<string, string>? overrides)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in FeatureAccessCatalog)
+        {
+            if (overrides is not null &&
+                overrides.TryGetValue(item.Key, out var sel) &&
+                (string.Equals(sel, "Free", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(sel, "Paid", StringComparison.OrdinalIgnoreCase)))
+            {
+                map[item.Key] = string.Equals(sel, "Paid", StringComparison.OrdinalIgnoreCase) ? "Paid" : "Free";
+            }
+            else
+            {
+                map[item.Key] = item.DefaultPlan;
+            }
+        }
+        return map;
+    }
+
     private bool IsEnvAdminMatch(string? email, string? username, string? googleEmail = null, string? facebookEmail = null)
     {
         var envAdmins = _configuration.GetSection("AdminBootstrap:Users").GetChildren().ToList();
@@ -253,6 +325,16 @@ public sealed class AdminSettingsController : ControllerBase
             aiFields,
             serviceCosts = BillingCatalog.GetServiceCosts(),
             offersByRegion,
+            featureAccess = FeatureAccessCatalog.Select(f =>
+            {
+                var current = cfg.FeaturePlanAccess is not null &&
+                              cfg.FeaturePlanAccess.TryGetValue(f.Key, out var ov) &&
+                              (string.Equals(ov, "Free", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(ov, "Paid", StringComparison.OrdinalIgnoreCase))
+                    ? (string.Equals(ov, "Paid", StringComparison.OrdinalIgnoreCase) ? "Paid" : "Free")
+                    : f.DefaultPlan;
+                return new FeatureAccessItemDto(f.Key, f.TabKey, f.TabName, f.TabIcon, f.Label, f.Description, current);
+            }).ToList(),
             projectLimits = new
             {
                 maxProjectsFree = cfg.MaxProjectsFree,
@@ -385,6 +467,42 @@ public sealed class AdminSettingsController : ControllerBase
             maxProjectsFree = freeMax,
             maxProjectsPaid = paidMax,
             message = "Limites de projetos atualizados com sucesso."
+        });
+    }
+
+    [HttpPut("feature-access")]
+    public async Task<IActionResult> UpdateFeatureAccess([FromBody] UpdateFeatureAccessRequest request, CancellationToken ct)
+    {
+        if (!await IsAdminAuthorizedAsync(ct))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Acesso restrito ao Administrador." });
+
+        var validKeys = FeatureAccessCatalog.Select(f => f.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        await _settingsService.UpdateAsync(cfg =>
+        {
+            cfg.FeaturePlanAccess ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (request.FeaturePlanAccess is not null)
+            {
+                foreach (var kv in request.FeaturePlanAccess)
+                {
+                    var key = kv.Key?.Trim();
+                    var val = kv.Value?.Trim();
+                    if (!string.IsNullOrWhiteSpace(key) &&
+                        validKeys.Contains(key) &&
+                        (string.Equals(val, "Free", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(val, "Paid", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        cfg.FeaturePlanAccess[key] = string.Equals(val, "Paid", StringComparison.OrdinalIgnoreCase) ? "Paid" : "Free";
+                    }
+                }
+            }
+        }, ct);
+
+        return Ok(new
+        {
+            saved = true,
+            featureAccess = BuildResolvedFeatureAccessMap(_settingsService.GetCurrent().FeaturePlanAccess),
+            message = "Permissões Free / Pro atualizadas com sucesso!"
         });
     }
 

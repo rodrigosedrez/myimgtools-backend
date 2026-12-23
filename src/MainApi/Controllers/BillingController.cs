@@ -86,11 +86,13 @@ public class BillingController : ControllerBase
     public IActionResult GetPortalLimits()
     {
         var cfg = _adminSettings?.GetCurrent();
+        var featureAccess = AdminSettingsController.BuildResolvedFeatureAccessMap(cfg?.FeaturePlanAccess);
         return Ok(new
         {
             maxProjectsFree = cfg?.MaxProjectsFree ?? 3,
             maxProjectsPaid = cfg?.MaxProjectsPaid ?? 30,
-            paidPostCancelRetentionDays = PaidPostCancelRetentionDays
+            paidPostCancelRetentionDays = PaidPostCancelRetentionDays,
+            featureAccess
         });
     }
 

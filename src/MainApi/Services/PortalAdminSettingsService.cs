@@ -46,6 +46,8 @@ public sealed class PortalAdminConfig
 
     public List<Guid> TestVisitorIds { get; set; } = [];
 
+    public Dictionary<string, string> FeaturePlanAccess { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     public PortalEmailConfig Email { get; set; } = new();
 }
 
