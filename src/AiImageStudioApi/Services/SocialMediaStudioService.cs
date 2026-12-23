@@ -110,6 +110,7 @@ public interface ISocialMediaStudioService
 {
     Task<SocialNarratorCatalogResponse> GetNarratorVoicesAsync(CancellationToken ct = default);
     Task<byte[]?> GetLocalizedSampleDemoMp3Async(string locale, CancellationToken ct = default);
+    Task<byte[]?> GetLocalizedVoicePreviewMp3Async(string voiceId, string locale, CancellationToken ct = default);
     IReadOnlyList<FreeMusicTrackInfo> GetFreeMusicCatalog();
     Task<FreeMusicSearchResponse> SearchFreeMusicAsync(string? provider, string? query, string? category, CancellationToken ct = default);
     Task<SocialAudioAssetResponse> ImportExternalFreeMusicAsync(ImportExternalMusicRequest request, CancellationToken ct = default);
@@ -229,6 +230,48 @@ public sealed class SocialMediaStudioService : ISocialMediaStudioService
         if (generated is null) return null;
 
         _localizedDemoCache[langKey] = generated.Value.Bytes;
+        try { await File.WriteAllBytesAsync(cacheFile, generated.Value.Bytes, ct); } catch { }
+        return generated.Value.Bytes;
+    }
+
+    public async Task<byte[]?> GetLocalizedVoicePreviewMp3Async(string voiceId, string locale, CancellationToken ct = default)
+    {
+        var safeVoiceId = new string((voiceId ?? string.Empty).Trim().Where(c => char.IsLetterOrDigit(c) || c == '-' || c == '_').ToArray());
+        if (string.IsNullOrWhiteSpace(safeVoiceId) || safeVoiceId.Length > 64)
+            return null;
+
+        var loc = (locale ?? "pt-BR").Trim().ToLowerInvariant();
+        var langKey = loc.StartsWith("en") ? "en-us" : loc.StartsWith("es") ? "es-419" : "pt-br";
+        var cacheKey = $"voice_{safeVoiceId}_{langKey}";
+
+        if (_localizedDemoCache.TryGetValue(cacheKey, out var cached) && cached.Length > 256)
+            return cached;
+
+        var cacheDir = Path.Combine(Path.GetTempPath(), "myimgtools_demo_cache");
+        Directory.CreateDirectory(cacheDir);
+        var cacheFile = Path.Combine(cacheDir, $"{cacheKey}.mp3");
+        if (File.Exists(cacheFile) && new FileInfo(cacheFile).Length > 256)
+        {
+            var diskBytes = await File.ReadAllBytesAsync(cacheFile, ct);
+            _localizedDemoCache[cacheKey] = diskBytes;
+            return diskBytes;
+        }
+
+        if (!_config.ElevenLabsConfigured)
+            return null;
+
+        var sampleText = langKey switch
+        {
+            "en-us" => "Hi! This is a real sample of my voice in English.",
+            "es-419" => "¡Hola! Esta es una muestra real de mi voz en español.",
+            _ => "Olá! Esta é uma amostra real da minha voz em português."
+        };
+
+        var generated = await TryGenerateDirectElevenLabsTtsAsync(sampleText, safeVoiceId, 1.0, ct);
+        if (generated is null || generated.Value.Bytes.Length <= 256)
+            return null;
+
+        _localizedDemoCache[cacheKey] = generated.Value.Bytes;
         try { await File.WriteAllBytesAsync(cacheFile, generated.Value.Bytes, ct); } catch { }
         return generated.Value.Bytes;
     }

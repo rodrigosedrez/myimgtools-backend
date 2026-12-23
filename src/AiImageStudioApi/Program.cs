@@ -683,6 +683,15 @@ aiGroup.MapGet("/social/voices", async (ISocialMediaStudioService social, Cancel
     return Results.Ok(catalog);
 });
 
+aiGroup.MapGet("/social/voices/{voiceId}/preview", async (string voiceId, string? locale, ISocialMediaStudioService social, CancellationToken ct) =>
+{
+    var bytes = await social.GetLocalizedVoicePreviewMp3Async(voiceId, locale ?? "pt-BR", ct);
+    if (bytes is null || bytes.Length == 0)
+        return Results.NotFound(new { message = "Amostra de voz temporariamente indisponível." });
+
+    return Results.File(bytes, "audio/mpeg", $"voice_{voiceId}_{locale ?? "pt-BR"}.mp3");
+});
+
 aiGroup.MapGet("/social/sample-demo", async (string? locale, ISocialMediaStudioService social, CancellationToken ct) =>
 {
     var bytes = await social.GetLocalizedSampleDemoMp3Async(locale ?? "pt-BR", ct);
