@@ -23,6 +23,7 @@ public class UsersController : ControllerBase
     private readonly IConfiguration? _configuration;
     private readonly AppDbContext? _db;
     private readonly IPromoCodeService? _promoService;
+    private readonly IPortalAdminSettingsService? _adminSettings;
 
     public UsersController(
         IUserAccountRepository userRepository,
@@ -30,7 +31,8 @@ public class UsersController : ControllerBase
         IPortalEmailService? emailService = null,
         IConfiguration? configuration = null,
         AppDbContext? db = null,
-        IPromoCodeService? promoService = null)
+        IPromoCodeService? promoService = null,
+        IPortalAdminSettingsService? adminSettings = null)
     {
         _userRepository = userRepository;
         _creditTransactionRepository = creditTransactionRepository;
@@ -38,6 +40,7 @@ public class UsersController : ControllerBase
         _configuration = configuration;
         _db = db;
         _promoService = promoService;
+        _adminSettings = adminSettings;
     }
 
     public sealed record RegisterUserRequest(string Username, string Email, string Password, string? PromoCode = null, string? LocalIp = null, string? PreferredLocale = null);
@@ -706,6 +709,10 @@ public class UsersController : ControllerBase
         if (await _userRepository.GetByEmailAsync(email, cancellationToken) is not null)
             return Conflict(new { message = $"O e-mail '{email}' já está cadastrado." });
 
+        var resolvedInitialCredits = initialCredits ?? (planTier == UserPlanTier.Free
+            ? (_adminSettings?.GetCurrent().FreePlanInitialCredits ?? UserPlanTier.Free.DefaultInitialCredits())
+            : planTier.DefaultInitialCredits());
+
         var scopes = string.Join(' ', OAuth2Scopes.StandardUserScopes);
         var entity = new UserAccount(
             username: username,
@@ -715,7 +722,7 @@ public class UsersController : ControllerBase
             allowedScopes: scopes,
             adminKeyHash: null,
             planTier: planTier,
-            initialCredits: initialCredits);
+            initialCredits: resolvedInitialCredits);
 
         var normLocale = PortalEmailConfig.NormalizeLocale(preferredLocale);
         entity.UpdatePreferences(entity.PreferredTheme, normLocale);

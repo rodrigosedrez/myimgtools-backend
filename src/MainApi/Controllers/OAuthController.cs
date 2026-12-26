@@ -30,6 +30,7 @@ public class OAuthController : ControllerBase
     private readonly IHttpClientFactory? _httpClientFactory;
     private readonly IUserLibraryItemRepository? _libraryRepository;
     private readonly IPortalEmailService? _emailService;
+    private readonly IPortalAdminSettingsService? _adminSettings;
 
     public OAuthController(
         IOAuthTokenService tokenService,
@@ -40,7 +41,8 @@ public class OAuthController : ControllerBase
         IHostEnvironment? environment = null,
         IHttpClientFactory? httpClientFactory = null,
         IUserLibraryItemRepository? libraryRepository = null,
-        IPortalEmailService? emailService = null)
+        IPortalEmailService? emailService = null,
+        IPortalAdminSettingsService? adminSettings = null)
     {
         _tokenService = tokenService;
         _userRepository = userRepository;
@@ -51,6 +53,7 @@ public class OAuthController : ControllerBase
         _httpClientFactory = httpClientFactory;
         _libraryRepository = libraryRepository;
         _emailService = emailService;
+        _adminSettings = adminSettings;
     }
 
     public sealed record DirectLoginRequest(string Identifier, string Password);
@@ -733,6 +736,7 @@ public class OAuthController : ControllerBase
 
             var permanentRandomPassword = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
             var scopes = string.Join(' ', OAuth2Scopes.StandardUserScopes);
+            var freeInitialCredits = _adminSettings?.GetCurrent().FreePlanInitialCredits ?? UserPlanTier.Free.DefaultInitialCredits();
             user = new UserAccount(
                 username: cleanUsername,
                 email: normalizedEmail,
@@ -740,7 +744,8 @@ public class OAuthController : ControllerBase
                 isAdmin: false,
                 allowedScopes: scopes,
                 adminKeyHash: null,
-                planTier: UserPlanTier.Free);
+                planTier: UserPlanTier.Free,
+                initialCredits: freeInitialCredits);
 
             var socialLocale = PortalEmailConfig.NormalizeLocale(Request.Headers.AcceptLanguage.FirstOrDefault());
             user.UpdatePreferences(user.PreferredTheme, socialLocale);

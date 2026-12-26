@@ -91,6 +91,7 @@ public class BillingController : ControllerBase
         {
             maxProjectsFree = cfg?.MaxProjectsFree ?? 3,
             maxProjectsPaid = cfg?.MaxProjectsPaid ?? 30,
+            freePlanInitialCredits = cfg?.FreePlanInitialCredits ?? 10,
             paidPostCancelRetentionDays = PaidPostCancelRetentionDays,
             featureAccess
         });

@@ -74,7 +74,11 @@ public sealed class AdminSettingsController : ControllerBase
     public sealed record UpdateCostsRequest(Dictionary<string, int> ServiceCostOverrides);
     public sealed record OfferOverrideInput(string Region, string OfferCode, decimal DisplayAmount, int CreditsGranted);
     public sealed record UpdatePlansRequest(List<OfferOverrideInput> Offers);
-    public sealed record UpdateProjectLimitsRequest(int MaxProjectsFree, int MaxProjectsPaid);
+    public sealed record UpdateProjectLimitsRequest(
+        int MaxProjectsFree,
+        int MaxProjectsPaid,
+        int? FreePlanInitialCredits = null,
+        bool ApplyToExistingFreeAccounts = false);
     public sealed record FeatureAccessItemDto(
         string FeatureKey,
         string TabKey,
@@ -382,6 +386,7 @@ public sealed class AdminSettingsController : ControllerBase
             {
                 maxProjectsFree = cfg.MaxProjectsFree,
                 maxProjectsPaid = cfg.MaxProjectsPaid,
+                freePlanInitialCredits = cfg.FreePlanInitialCredits,
                 paidPostCancelRetentionDays = BillingController.PaidPostCancelRetentionDays
             },
             email = new
@@ -515,19 +520,66 @@ public sealed class AdminSettingsController : ControllerBase
 
         var freeMax = Math.Clamp(request.MaxProjectsFree, 1, 500);
         var paidMax = Math.Clamp(request.MaxProjectsPaid, freeMax, 5000);
+        var currentFreeCredits = _settingsService.GetCurrent().FreePlanInitialCredits;
+        var nextFreeCredits = request.FreePlanInitialCredits.HasValue
+            ? Math.Clamp(request.FreePlanInitialCredits.Value, 0, 10000)
+            : currentFreeCredits;
 
         await _settingsService.UpdateAsync(cfg =>
         {
             cfg.MaxProjectsFree = freeMax;
             cfg.MaxProjectsPaid = paidMax;
+            cfg.FreePlanInitialCredits = nextFreeCredits;
         }, ct);
+
+        int updatedAccounts = 0;
+        if (request.ApplyToExistingFreeAccounts && request.FreePlanInitialCredits.HasValue)
+        {
+            var paidBuyerIds = await _db.CreditTransactions
+                .AsNoTracking()
+                .Where(t => t.Type == CreditTransactionType.Purchase || t.Type == CreditTransactionType.SubscriptionGrant)
+                .Select(t => t.UserAccountId)
+                .Distinct()
+                .ToListAsync(ct);
+            var paidSet = paidBuyerIds.ToHashSet();
+
+            var freeAccounts = await _db.UserAccounts
+                .Where(u => u.IsActive && !u.IsAdmin && u.PlanTier == UserPlanTier.Free)
+                .ToListAsync(ct);
+
+            foreach (var acc in freeAccounts)
+            {
+                if (IsEnvAdminMatch(acc.Email, acc.Username, acc.GoogleEmail, acc.FacebookEmail)) continue;
+                if (paidSet.Contains(acc.Id)) continue;
+
+                var diff = nextFreeCredits - acc.CreditBalance;
+                if (diff == 0) continue;
+
+                CreditTransaction tx;
+                if (diff > 0)
+                {
+                    tx = acc.AddCredits(diff, CreditTransactionType.AdminAdjustment, $"Ajuste global de créditos do Plano Free ({nextFreeCredits} créditos)");
+                }
+                else
+                {
+                    tx = acc.ConsumeCredits(Math.Abs(diff), $"Ajuste global de créditos do Plano Free ({nextFreeCredits} créditos)");
+                }
+                await _userRepository.UpdateAsync(acc, ct);
+                await _creditRepo.AddAsync(tx, ct);
+                updatedAccounts++;
+            }
+        }
 
         return Ok(new
         {
             saved = true,
             maxProjectsFree = freeMax,
             maxProjectsPaid = paidMax,
-            message = "Limites de projetos atualizados com sucesso."
+            freePlanInitialCredits = nextFreeCredits,
+            updatedAccounts,
+            message = request.ApplyToExistingFreeAccounts
+                ? $"Limites e Plano Free ({nextFreeCredits} créditos) atualizados! {updatedAccounts} conta(s) Free sincronizada(s)."
+                : $"Limites e Plano Free ({nextFreeCredits} créditos) atualizados com sucesso."
         });
     }
 

@@ -129,6 +129,7 @@ public sealed class PortalAdminConfig
 
     public int MaxProjectsFree { get; set; } = 3;
     public int MaxProjectsPaid { get; set; } = 30;
+    public int FreePlanInitialCredits { get; set; } = 10;
 
     public List<Guid> TestVisitorIds { get; set; } = [];
 
